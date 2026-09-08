@@ -14,6 +14,12 @@ work/
 .alma-snapshots/
 .alma/
 
+# Mimosa runtime state (agent session/history/reports)
+.mimosa/
+
+# Editor backup files
+*.bak
+
 # Environment overrides
 .env.local
 .env.production
