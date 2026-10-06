@@ -1,4 +1,5 @@
 import { type ChildProcess, spawn } from "node:child_process";
+import { realpathSync } from "node:fs";
 import type { Config } from "./config.js";
 
 export type MimoResponse = {
@@ -21,6 +22,16 @@ export type PermissionRequest = {
   readonly permission: string;
   readonly patterns: readonly string[];
   readonly sessionId: string;
+};
+
+/**
+ * A previously-tracked permission ask that got answered without the bot
+ * (ask timeout auto-reject, or a decision made in another client).
+ */
+export type PermissionResolved = {
+  readonly requestId: string;
+  readonly sessionId: string;
+  readonly reply: string;
 };
 
 export type SessionInfo = {
@@ -48,9 +59,28 @@ export class SessionNotFoundError extends Error {
   }
 }
 
+/**
+ * Thrown when the server answers 409 for a prompt. serve >= 0.1.15 returns
+ * 409 BusyError instead of queueing when the session's runner is still busy
+ * with a previous (e.g. aborted-but-not-yet-idle) prompt.
+ */
+export class SessionBusyError extends Error {
+  constructor(path: string) {
+    super(`Session busy: ${path}`);
+    this.name = "SessionBusyError";
+  }
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
+
+/**
+ * Upper bound for the optional server-policy calls. They run against servers
+ * the bot may not fully control (external MIMO_API_URL), so they must never
+ * hang the event stream or a command handler.
+ */
+const POLICY_REQUEST_TIMEOUT_MS = 10_000;
 
 /** "provider/model" → { providerID, modelID } for the session message API. */
 export function parseModel(ref: string): {
@@ -165,6 +195,21 @@ function parseSseFrame(frame: string): Record<string, unknown> | undefined {
 }
 
 /**
+ * Resolve a work directory to its true path. The server resolves ?directory
+ * the same way before keying/filtering sessions, so a symlinked path (e.g.
+ * /tmp → /private/tmp on macOS) would silently mismatch: sessions created
+ * through the bot would never show up in /session listings. Falls back to
+ * the raw path when the directory does not exist (yet).
+ */
+export function resolveRealPath(dir: string): string {
+  try {
+    return realpathSync(dir);
+  } catch {
+    return dir;
+  }
+}
+
+/**
  * Manages the `mimo serve` process the bot talks to.
  *
  * When MIMO_API_URL is set the server is external and nothing is spawned;
@@ -181,17 +226,30 @@ export class MimoServer {
   private readonly cliPath: string;
   private readonly externalUrl: string | undefined;
   private workDir: string;
+  /**
+   * Increments on every managed spawn (initial start, crash auto-restart,
+   * /workdir restart). Identifies the server PROCESS instance: runtime
+   * policy (ask timeout, never-ask) is instance-scoped, so a new generation
+   * means it must be re-asserted. External servers keep a static generation
+   * — the bot cannot observe their restarts.
+   */
+  private generation = 0;
 
   constructor(config: Config) {
     this.port = config.servePort;
     this.cliPath = config.mimoCliPath;
-    this.workDir = config.mimoWorkDir;
+    this.workDir = resolveRealPath(config.mimoWorkDir);
     this.externalUrl = config.mimoApiUrl;
   }
 
   /** True when the bot owns the serve process. */
   get isManaged(): boolean {
     return this.externalUrl === undefined;
+  }
+
+  /** Current managed-server generation (see the field comment). */
+  get serverGeneration(): number {
+    return this.generation;
   }
 
   get url(): string {
@@ -203,7 +261,7 @@ export class MimoServer {
   }
 
   set workdir(dir: string) {
-    this.workDir = dir;
+    this.workDir = resolveRealPath(dir);
   }
 
   /** Start (or connect to) the server and wait until it answers health. */
@@ -260,6 +318,7 @@ export class MimoServer {
       env: { ...process.env },
     });
     this.proc = proc;
+    this.generation++;
 
     proc.stdout?.on("data", (c: Buffer) => {
       const line = c.toString().trim();
@@ -323,6 +382,8 @@ export class MimoClient {
   private readonly server: MimoServer;
   private readonly skipPermissions: boolean;
   private readonly runTimeoutMs: number;
+  private readonly permissionAskTimeoutMs?: number;
+  private readonly questionNeverAsk?: boolean;
   private sessions = new Map<string, string>();
   private sessionChats = new Map<string, string>();
   private chatModels = new Map<string, string>();
@@ -336,14 +397,33 @@ export class MimoClient {
   private eventController: AbortController | null = null;
   private eventsRunning = false;
   private cachedVersion: string | undefined;
+  /** Identity of the server instance (url+workdir+generation) whose runtime
+   *  policy state is known to match ours; see ensureServerPolicy(). */
+  private policyKey: string | null = null;
+  /**
+   * Permission asks forwarded to the bot and not yet answered: requestId →
+   * sessionId. Used to detect asks the server resolved on its own (the
+   * ask-timeout auto-reject publishes permission.replied without a bot
+   * reply) so the bot can expire the stale Telegram buttons.
+   */
+  private pendingAsks = new Map<string, string>();
 
   /** Called on every permission.asked event (unless skipPermissions). */
   onPermissionRequest?: (request: PermissionRequest) => void;
+
+  /**
+   * Called when a permission ask was answered server-side without the bot
+   * (ask-timeout auto-reject, or a decision made in another client). Used to
+   * expire the stale Telegram buttons.
+   */
+  onPermissionResolved?: (resolved: PermissionResolved) => void;
 
   constructor(config: Config, server: MimoServer) {
     this.server = server;
     this.skipPermissions = config.skipPermissions;
     this.runTimeoutMs = config.runTimeoutMs;
+    this.permissionAskTimeoutMs = config.permissionAskTimeoutMs;
+    this.questionNeverAsk = config.questionNeverAsk;
   }
 
   // ── per-chat state ──────────────────────────────────
@@ -359,16 +439,40 @@ export class MimoClient {
   async setWorkDir(workDir: string): Promise<void> {
     this.server.workdir = workDir;
     await this.server.restart();
+    // The restarted server (or the external instance for a new directory)
+    // holds fresh runtime policy state; re-assert ours for it.
+    await this.ensureServerPolicy();
   }
 
   clearSession(chatId: string): void {
     const sessionId = this.sessions.get(chatId);
-    if (sessionId) this.sessionChats.delete(sessionId);
+    if (sessionId) {
+      this.sessionChats.delete(sessionId);
+      this.forgetPendingAsks(sessionId);
+    }
     this.sessions.delete(chatId);
     this.chatModels.delete(chatId);
     this.chatAgents.delete(chatId);
     this.chatRuns.delete(chatId);
     this.pendingCancels.delete(chatId);
+  }
+
+  /**
+   * Drop tracked asks for a session the bot will no longer answer for (abort,
+   * cancel, session delete). The server drops such asks WITHOUT publishing
+   * permission.replied, so notify here — otherwise the Telegram buttons stay
+   * live and a later tap would "approve" a dead ask.
+   */
+  private forgetPendingAsks(sessionId: string): void {
+    for (const [requestId, sid] of this.pendingAsks) {
+      if (sid !== sessionId) continue;
+      this.pendingAsks.delete(requestId);
+      this.onPermissionResolved?.({
+        requestId,
+        sessionId,
+        reply: "dropped",
+      });
+    }
   }
 
   setSession(chatId: string, sessionId: string): void {
@@ -407,6 +511,74 @@ export class MimoClient {
     return (await this.server.health()).ok;
   }
 
+  /**
+   * Apply the policy exactly once per server instance (url+workdir+
+   * generation). Transient SSE reconnects to the SAME instance must not
+   * re-POST: they would silently overwrite ask-timeout changes made by
+   * another client (e.g. the TUI on an external serve). A managed crash
+   * restart bumps the generation, so the next reconnect re-applies; a
+   * /workdir switch changes the key, so setWorkDir re-applies immediately.
+   */
+  private async ensureServerPolicy(): Promise<void> {
+    const key = `${this.server.url}#${this.server.workdir}#${this.server.serverGeneration}`;
+    if (this.policyKey === key) return;
+    this.policyKey = key;
+    await this.applyServerPolicy();
+  }
+
+  /**
+   * Push the bot's server-side policy (permission ask timeout, question
+   * never-ask) to the connected serve (public for tooling/tests — runtime
+   * callers go through ensureServerPolicy). Both are instance-scoped (per
+   * directory) runtime state, so this must run again after every server
+   * start/restart and workdir switch. Optional behaviour: on servers without
+   * these endpoints the failures are logged and ignored — the bot must never
+   * fail to start over them. The ask-timeout POST is skipped in
+   * skipPermissions mode (no human in the loop to time out); never-ask
+   * applies regardless — internal question paths are not gated by the
+   * per-session deny rule.
+   */
+  async applyServerPolicy(): Promise<void> {
+    if (!this.skipPermissions && this.permissionAskTimeoutMs != null) {
+      const ms =
+        this.permissionAskTimeoutMs > 0 ? this.permissionAskTimeoutMs : null;
+      try {
+        await this.request(
+          "/permission/ask-timeout",
+          "POST",
+          { ms },
+          {
+            signal: AbortSignal.timeout(POLICY_REQUEST_TIMEOUT_MS),
+          },
+        );
+      } catch (err) {
+        console.warn(
+          `[mimo] failed to set permission ask timeout: ${
+            err instanceof Error ? err.message : err
+          }`,
+        );
+      }
+    }
+    if (this.questionNeverAsk) {
+      try {
+        await this.request(
+          "/question/never-ask",
+          "POST",
+          { enabled: true },
+          {
+            signal: AbortSignal.timeout(POLICY_REQUEST_TIMEOUT_MS),
+          },
+        );
+      } catch (err) {
+        console.warn(
+          `[mimo] failed to enable question never-ask: ${
+            err instanceof Error ? err.message : err
+          }`,
+        );
+      }
+    }
+  }
+
   async getVersion(): Promise<string> {
     if (this.cachedVersion) return this.cachedVersion;
     const health = await this.server.health();
@@ -436,6 +608,7 @@ export class MimoClient {
   }
 
   async deleteSession(sessionId: string): Promise<void> {
+    this.forgetPendingAsks(sessionId);
     await this.request(`/session/${encodeURIComponent(sessionId)}`, "DELETE");
   }
 
@@ -471,11 +644,26 @@ export class MimoClient {
     requestId: string,
     reply: "once" | "always" | "reject",
   ): Promise<void> {
-    await this.request(
-      `/permission/${encodeURIComponent(requestId)}/reply`,
-      "POST",
-      { reply },
-    );
+    // Untracked before the round-trip: the server echoes permission.replied
+    // for bot-relayed replies too, and the handler must not see this ask as
+    // "resolved without the bot".
+    const tracked = this.pendingAsks.get(requestId);
+    this.pendingAsks.delete(requestId);
+    try {
+      await this.request(
+        `/permission/${encodeURIComponent(requestId)}/reply`,
+        "POST",
+        { reply },
+      );
+    } catch (err) {
+      // A failed reply keeps the ask live on the server (the bot's callback
+      // handler lets the user retry); resume tracking so a later server-side
+      // resolution is still noticed.
+      if (tracked !== undefined) {
+        this.pendingAsks.set(requestId, tracked);
+      }
+      throw err;
+    }
   }
 
   // ── run ─────────────────────────────────────────────
@@ -507,13 +695,25 @@ export class MimoClient {
     };
 
     // A stale bound session retries exactly once with a fresh session; a
-    // second failure propagates to the caller.
+    // second failure propagates to the caller. A 409 BusyError (serve >=
+    // 0.1.15 no longer queues prompts on a busy session runner) is recovered
+    // by aborting the stuck runner first, then retrying the same session.
     let retried = false;
+    let busyRetried = false;
     this.runningChats.add(chatId);
     try {
       try {
         return await run(sessionId);
       } catch (err) {
+        if (!busyRetried && sessionId && err instanceof SessionBusyError) {
+          busyRetried = true;
+          console.warn(
+            `[mimo] session ${sessionId} busy; aborting the stuck runner and retrying`,
+          );
+          await this.abortSession(sessionId).catch(() => {});
+          await sleep(500);
+          return run(sessionId);
+        }
         if (!retried && sessionId && err instanceof SessionNotFoundError) {
           retried = true;
           console.warn(
@@ -587,6 +787,8 @@ export class MimoClient {
         this.runs.delete(sessionId);
         this.chatRuns.delete(chatId);
         controller.abort();
+        // Dropped asks never publish permission.replied; expire them.
+        this.forgetPendingAsks(sessionId);
         this.abortSession(sessionId).catch(() => {});
       }, this.runTimeoutMs);
     }
@@ -696,6 +898,10 @@ export class MimoClient {
     }
     this.runs.delete(sessionId);
     this.chatRuns.delete(chatId);
+    // An aborted run never answers its outstanding asks; the server drops
+    // them without publishing permission.replied, so forget them here to
+    // keep pendingAsks from growing.
+    this.forgetPendingAsks(sessionId);
     await this.abortSession(sessionId).catch(() => {});
     return true;
   }
@@ -725,6 +931,12 @@ export class MimoClient {
           throw new Error(`event stream status ${res.status}`);
         }
         attempt = 0;
+        // The instance is up (first connect, or a reconnect after the
+        // managed server crashed and restarted). Policy state is
+        // instance-scoped, so (re-)assert it for this instance — once, not
+        // on every transient reconnect. Detached: must never delay event
+        // consumption.
+        void this.ensureServerPolicy();
         for await (const event of parseSse(res.body)) {
           if (!this.eventsRunning) break;
           this.routeEvent(event);
@@ -751,6 +963,10 @@ export class MimoClient {
       this.routePermission(event);
       return;
     }
+    if (event.type === "permission.replied") {
+      this.routePermissionReplied(event);
+      return;
+    }
     const runEvent = toRunEvent(event);
     if (!runEvent) return;
     const state = this.runs.get(runEvent.sessionID);
@@ -760,6 +976,25 @@ export class MimoClient {
       return;
     }
     state.onEvent(runEvent);
+  }
+
+  /**
+   * permission.replied carries {sessionID, requestID, reply}. It fires both
+   * for replies relayed from Telegram and for server-side resolutions the bot
+   * did not make (ask-timeout auto-reject, another client). Only the latter
+   * still has an entry in pendingAsks.
+   */
+  private routePermissionReplied(event: Record<string, unknown>): void {
+    const properties = event.properties as Record<string, unknown> | undefined;
+    if (!properties) return;
+    const requestId = String(properties.requestID ?? "");
+    if (!requestId || !this.pendingAsks.has(requestId)) return;
+    this.pendingAsks.delete(requestId);
+    this.onPermissionResolved?.({
+      requestId,
+      sessionId: String(properties.sessionID ?? ""),
+      reply: String(properties.reply ?? ""),
+    });
   }
 
   private routePermission(event: Record<string, unknown>): void {
@@ -783,6 +1018,7 @@ export class MimoClient {
       });
       return;
     }
+    this.pendingAsks.set(request.requestId, request.sessionId);
     this.onPermissionRequest?.(request);
   }
 
@@ -805,11 +1041,26 @@ export class MimoClient {
       signal: init?.signal,
     });
     if (res.status === 404) throw new SessionNotFoundError(path);
+    if (res.status === 409) throw new SessionBusyError(path);
     if (!res.ok) {
+      // serve >= 0.1.15 rejects ?directory= targets outside the server's
+      // working directory with 403 (unless MIMOCODE_SERVER_PASSWORD was set
+      // by the server operator). Explain the usual cause for external servers.
+      if (res.status === 403 && !this.server.isManaged) {
+        throw new Error(
+          `mimo server error 403: the directory "${this.server.workdir}" is outside the external server's working directory ` +
+            `(set MIMO_WORK_DIR to match, or start the external server with the same cwd)`,
+        );
+      }
       const detail = (await res.text()).slice(0, 200);
       throw new Error(`mimo server error ${res.status}: ${detail}`);
     }
-    const text = await res.text();
+    // Whitespace-only bodies are real: serve 0.1.15 streams keep-alive
+    // spaces while a run is in flight and writes nothing more when the run
+    // fails before completing, so a failed prompt can answer 200 with " "
+    // (or empty) instead of JSON. Trim before parsing and treat blank bodies
+    // as absent so the SSE session.error path surfaces the actual cause.
+    const text = (await res.text()).trim();
     return text ? JSON.parse(text) : undefined;
   }
 }

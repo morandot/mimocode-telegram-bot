@@ -47,6 +47,8 @@ const cfg: Config = {
   servePort: 4096,
   mimoCliPath: "mimo",
   runTimeoutMs: 0,
+  permissionAskTimeoutMs: 0,
+  questionNeverAsk: false,
   showText: "full",
   showReasoning: "off",
   showToolUse: "off",

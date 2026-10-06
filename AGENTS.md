@@ -14,6 +14,18 @@
 
 * **Server model:** the bot spawns a managed `mimo serve` (port `MIMO_SERVE_PORT`, default 4096) and talks to it over HTTP + SSE. `MIMO_API_URL` switches to an externally managed server (no spawn). `/workdir` changes restart the managed server.
 
+* **serve 0.1.15 protocol facts** (verified against a live server; encoded in the E2E suites):
+  * A busy session runner answers 409 BusyError instead of queueing — `MimoClient` aborts and retries once.
+  * A failed run can answer 200 with whitespace/empty body; the cause travels via SSE `session.error` or `info.error`. Never surface JSON parse errors.
+  * `?directory=` outside the server cwd answers 403 `directory_not_allowed`.
+  * The server resolves `?directory=` to its real path (`/tmp` → `/private/tmp` on macOS); `MimoServer` therefore sends `resolveRealPath(workdir)` — keep it that way or session listings silently come back empty.
+  * Prompt responses stream keep-alive whitespace before the final JSON envelope; JSON.parse must tolerate surrounding whitespace.
+  * `MimoClient` (re-)asserts instance-scoped runtime policy — `POST /permission/ask-timeout {ms}` and `POST /question/never-ask {enabled}` — once per server instance (deduped by url+workdir+generation), so it runs on first connect, after a managed crash restart, and on `/workdir` switch. Transient SSE reconnects to the SAME instance must NOT re-POST (that would silently revert ask-timeout changes made by another client, e.g. the TUI). The ask-timeout POST is skipped when `MIMO_SKIP_PERMISSIONS=true`; never-ask applies regardless (headless-safe: with no human in the loop the model should decide questions itself). Both are best-effort — warn, never throw; the bot must still start against servers without these endpoints.
+  * Unanswered asks the bot forwarded are tracked (`pendingAsks`); `permission.replied` for a tracked ask means the SERVER resolved it (ask timeout or another client) → `onPermissionResolved` expires the Telegram buttons. Aborts/cancels drop asks WITHOUT publishing `permission.replied`, so `forgetPendingAsks` fires the same hook with `reply: "dropped"`. The notice must never claim "timed out" specifically — `permission.replied` carries no reason discriminator (an explicit reject from another client looks identical).
+  * The prompt path stays on the synchronous `POST /session/:id/message`, **not** `prompt_async`. Completion over SSE is not dependable: `session.idle` is deprecated, and the idle/busy status is published for the main agent only (`run-state.ts`: actors do not emit it) — a run that hands off to a subagent never signals the end. The sync response parts are the authoritative content source, which also avoids `prompt_async`'s 20/min rate limit.
+
+* **Bare `mimo serve` no longer defaults to port 4096** (upstream removed that preference; it binds an OS-assigned ephemeral port). The bot always passes `--port MIMO_SERVE_PORT`, so it is unaffected — but docs telling users to start a server manually must include `--port`.
+
 * **Workspace root:** `MIMO_WORKDIR_ROOT` (defaults to `MIMO_WORK_DIR` or cwd) is the hard boundary for `/workdir` navigation and folder creation. All filesystem paths must stay inside it.
 
 ## Commands
@@ -22,8 +34,9 @@
 # Needed for commands that invoke `bun` internally:
 export PATH="$HOME/.bun/bin:$PATH"
 
-bun test                        # all unit tests
-bun test src/mimo.test.ts       # single file
+bun test                        # all tests (unit + in-process E2E)
+bun test src/bot.e2e.test.ts    # bot-layer E2E only
+bun test src/mimo.e2e.test.ts   # client-layer protocol E2E only
 bun run lint                    # biome check src/
 bun run lint:fix                # auto-fix safe issues
 bun run format                  # biome format write
@@ -32,19 +45,38 @@ export PATH="$HOME/.bun/bin:$PATH" && bun run build
 bun run dev                     # watch mode
 ```
 
+> `biome` may be unavailable as a global binary; `bunx @biomejs/biome check src/ tests/` is the equivalent (config covers both dirs).
+
 ## Verification Order
 
 Run in order, all must pass:
 
-1. `bun run lint`
+1. `bun run lint` (or `bunx @biomejs/biome check src/ tests/`)
 2. `export PATH="$HOME/.bun/bin:$PATH" && bun run typecheck`
 3. `export PATH="$HOME/.bun/bin:$PATH" && bun test`
 
-> Biome config also covers `tests/`. The `bun run lint` script only checks `src/` — run `npx @biomejs/biome check tests/` separately if test files changed.
+## Test Layers
 
-## Integration Tests
+* `src/*.test.ts` — unit tests against `src/testing/fake-mimo-serve.ts`, a protocol-faithful serve 0.1.15 stand-in (session CRUD, prompt params, SSE conversion, 409/403 recovery, timeouts, cancel races, permission routing).
+* `src/mimo.e2e.test.ts` — client-layer E2E over real HTTP/SSE: directory propagation, whitespace-heartbeat responses, SSE reconnect, timeout disconnects, real captured 0.1.15 event shapes.
+* `src/bot.e2e.test.ts` — bot-layer E2E: real `createBot()` + grammy `bot.handleUpdate()` with only the Telegram API transport intercepted. Covers every command, the permission button round-trip, document fallback, silent-failure diagnostics.
+* `tests/e2e-real.ts` — checks against a LIVE serve (see below).
+* `tests/helpers` style shared fixtures live in `src/testing/` (tsconfig rootDir is `src`; test-only code there is never bundled into `dist/`).
 
-`bun tests/integration.ts` requires a live `mimo` CLI (`npm i -g @mimo-ai/cli`). Skips cleanly if not installed.
+## Real-Server E2E
+
+```bash
+# against an already-running serve:
+MIMO_API_URL=http://127.0.0.1:4599 bun tests/e2e-real.ts
+
+# or let the script spawn the CLI itself:
+MIMO_CLI_PATH=/path/to/mimo bun tests/e2e-real.ts
+
+# optional real model round-trip (needs working credentials):
+MIMO_API_URL=http://127.0.0.1:4599 MIMO_TEST_MODEL=xiaomi/mimo-v2.6-flash bun tests/e2e-real.ts
+```
+
+Skips cleanly when no server is reachable. Most checks need no LLM credentials; auth/quota failures on the optional prompt check classify as environment skips.
 
 ## Architecture
 

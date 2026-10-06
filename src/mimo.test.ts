@@ -1,11 +1,4 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { once } from "node:events";
-import {
-  createServer,
-  type IncomingMessage,
-  type Server,
-  type ServerResponse,
-} from "node:http";
 import type { Config } from "./config.js";
 import {
   eventSessionId,
@@ -13,9 +6,11 @@ import {
   MimoServer,
   parseModel,
   parseSse,
+  resolveRealPath,
   SessionNotFoundError,
   toRunEvent,
 } from "./mimo.js";
+import { FakeMimoServe as FakeMimoServer } from "./testing/fake-mimo-serve.js";
 
 const baseConfig: Config = {
   telegramToken: "test-token",
@@ -27,241 +22,14 @@ const baseConfig: Config = {
   servePort: 4096,
   mimoCliPath: "mimo",
   runTimeoutMs: 0,
+  permissionAskTimeoutMs: 0,
+  questionNeverAsk: false,
   showText: "full",
   showReasoning: "off",
   showToolUse: "off",
   showStepStart: "off",
   showStepFinish: "off",
 };
-
-function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
-  return new Promise((resolve) => {
-    let body = "";
-    req.on("data", (c: Buffer) => (body += c.toString()));
-    req.on("end", () => {
-      try {
-        resolve(body ? (JSON.parse(body) as Record<string, unknown>) : {});
-      } catch {
-        resolve({});
-      }
-    });
-  });
-}
-
-/**
- * A fake `mimo serve` speaking the real HTTP surface: session CRUD, the
- * message endpoint, permission replies, agent listing, health, and an SSE
- * /event stream the test can push events into.
- */
-class FakeMimoServer {
-  server: Server;
-  port = 0;
-  sessions = new Map<string, { title: string }>();
-  promptBodies: Array<Record<string, unknown>> = [];
-  permissionReplies: Array<{ id: string; reply: unknown }> = [];
-  aborted: string[] = [];
-  deleted: string[] = [];
-  sseConnections = 0;
-  /** Parts returned by a successful message response. */
-  responseParts: Array<Record<string, unknown>> = [];
-  messageBehavior: "resolve" | "hang" | "404" | "model-error" | "stale-200" =
-    "resolve";
-  /** When true, GET /session/{id} answers 404 for ids not in the store. */
-  strictSessionGet = false;
-  /** Artificial delay (ms) before a POST /session responds. */
-  createDelayMs = 0;
-  sessionCreates = 0;
-  private sseResponses: ServerResponse[] = [];
-  private seq = 0;
-
-  constructor() {
-    this.server = createServer((req, res) => {
-      void this.handle(req, res);
-    });
-  }
-
-  async listen(): Promise<number> {
-    this.server.listen(0, "127.0.0.1");
-    await once(this.server, "listening");
-    const address = this.server.address();
-    if (address === null || typeof address === "string") return 4096;
-    return address.port;
-  }
-
-  async close(): Promise<void> {
-    for (const res of this.sseResponses) res.end();
-    this.sseResponses = [];
-    this.server.close();
-  }
-
-  /** Push an event to every connected /event stream. */
-  pushEvent(event: Record<string, unknown>): void {
-    for (const res of this.sseResponses) {
-      res.write(`data: ${JSON.stringify(event)}\n\n`);
-    }
-  }
-
-  private async handle(
-    req: IncomingMessage,
-    res: ServerResponse,
-  ): Promise<void> {
-    const url = new URL(req.url ?? "/", "http://127.0.0.1");
-    const method = req.method ?? "GET";
-
-    if (method === "GET" && url.pathname === "/global/health") {
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ status: "ok", version: "0.1.10" }));
-      return;
-    }
-
-    if (method === "GET" && url.pathname === "/event") {
-      res.writeHead(200, {
-        "Content-Type": "text/event-stream",
-        "Cache-Control": "no-cache",
-        Connection: "keep-alive",
-      });
-      this.sseConnections++;
-      this.sseResponses.push(res);
-      req.on("close", () => {
-        this.sseResponses = this.sseResponses.filter((r) => r !== res);
-      });
-      return;
-    }
-
-    if (method === "POST" && url.pathname === "/session") {
-      this.sessionCreates++;
-      if (this.createDelayMs > 0) {
-        await new Promise((resolve) => setTimeout(resolve, this.createDelayMs));
-      }
-      const body = await readJson(req);
-      const id = `sess-${++this.seq}`;
-      this.sessions.set(id, { title: String(body.title ?? "") });
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ id }));
-      return;
-    }
-
-    if (method === "GET" && url.pathname === "/session") {
-      const list = [...this.sessions.entries()].map(([id, s]) => ({
-        id,
-        title: s.title,
-        time: { created: 1, updated: 2 },
-      }));
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify(list));
-      return;
-    }
-
-    if (
-      method === "GET" &&
-      url.pathname.startsWith("/session/") &&
-      this.strictSessionGet
-    ) {
-      const id = url.pathname.slice("/session/".length);
-      if (!this.sessions.has(id)) {
-        res.writeHead(404, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "Session not found" }));
-        return;
-      }
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(
-        JSON.stringify({ id, title: this.sessions.get(id)?.title ?? "" }),
-      );
-      return;
-    }
-
-    if (method === "DELETE" && url.pathname.startsWith("/session/")) {
-      const id = url.pathname.slice("/session/".length);
-      this.deleted.push(id);
-      this.sessions.delete(id);
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end("{}");
-      return;
-    }
-
-    if (
-      method === "POST" &&
-      url.pathname.startsWith("/session/") &&
-      url.pathname.endsWith("/message")
-    ) {
-      const body = await readJson(req);
-      this.promptBodies.push(body);
-      if (this.messageBehavior === "404") {
-        res.writeHead(404, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "Session not found" }));
-        return;
-      }
-      if (this.messageBehavior === "hang") return;
-      if (this.messageBehavior === "model-error") {
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(
-          JSON.stringify({
-            info: {
-              error: {
-                name: "APIError",
-                data: { message: "Unsupported model mimo-auto" },
-              },
-            },
-          }),
-        );
-        return;
-      }
-      if (this.messageBehavior === "stale-200") {
-        // serve < v0.1.10 answers 200 + empty body for missing sessions.
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end("{}");
-        return;
-      }
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(
-        JSON.stringify({
-          parts: this.responseParts,
-        }),
-      );
-      return;
-    }
-
-    if (
-      method === "POST" &&
-      url.pathname.startsWith("/session/") &&
-      url.pathname.endsWith("/abort")
-    ) {
-      const id = url.pathname.slice("/session/".length, -"/abort".length);
-      this.aborted.push(id);
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify(true));
-      return;
-    }
-
-    if (
-      method === "POST" &&
-      url.pathname.startsWith("/permission/") &&
-      url.pathname.endsWith("/reply")
-    ) {
-      const id = url.pathname.slice("/permission/".length, -"/reply".length);
-      const body = await readJson(req);
-      this.permissionReplies.push({ id, reply: body.reply });
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end("{}");
-      return;
-    }
-
-    if (method === "GET" && url.pathname === "/agent") {
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(
-        JSON.stringify([
-          { name: "build", mode: "primary" },
-          { name: "plan", mode: "primary" },
-          { name: "explorer", mode: "subagent" },
-        ]),
-      );
-      return;
-    }
-
-    res.writeHead(404, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ error: "not found" }));
-  }
-}
 
 async function waitFor(
   condition: () => boolean,
@@ -286,7 +54,9 @@ function makeClient(
 }
 
 beforeEach(async () => {
-  fake = new FakeMimoServer();
+  // The server resolves the workdir the same way, so the fake must expect
+  // the resolved form (e.g. /tmp → /private/tmp on macOS).
+  fake = new FakeMimoServer(resolveRealPath(baseConfig.mimoWorkDir));
   const port = await fake.listen();
   fake.port = port;
 });
@@ -528,7 +298,7 @@ describe("MimoServer", () => {
     const server = new MimoServer({ ...baseConfig, servePort: port });
     const health = await server.health();
     expect(health.ok).toBe(true);
-    expect(health.version).toBe("0.1.10");
+    expect(health.version).toBe("0.1.15");
   });
 });
 
@@ -560,7 +330,14 @@ describe("MimoClient session API", () => {
 
   it("lists primary agents only", async () => {
     const { client } = makeClient(baseConfig, f().port);
-    expect(await client.listAgents()).toEqual(["build", "plan"]);
+    // build/plan/compose are "primary", general is "all", explorer is a
+    // "subagent" — only the first group is user-selectable.
+    expect(await client.listAgents()).toEqual([
+      "build",
+      "plan",
+      "compose",
+      "general",
+    ]);
   });
 
   it("replies to a permission request", async () => {
@@ -572,7 +349,7 @@ describe("MimoClient session API", () => {
   it("pings via health and caches the version", async () => {
     const { client } = makeClient(baseConfig, f().port);
     expect(await client.ping()).toBe(true);
-    expect(await client.getVersion()).toBe("0.1.10");
+    expect(await client.getVersion()).toBe("0.1.15");
   });
 });
 
@@ -714,13 +491,37 @@ describe("MimoClient.sendMessage", () => {
     const { client } = makeClient(baseConfig, f().port);
     client.setSession("chat1", "sess-stale");
     f().messageBehavior = "stale-200";
-    f().strictSessionGet = true;
     const run = client.sendMessage("chat1", "retry me").catch(() => undefined);
     await waitFor(() => f().promptBodies.length >= 2);
     const createdIds = [...f().sessions.keys()];
     expect(createdIds).toHaveLength(1);
     expect(client.getSessionId("chat1")).toBe(createdIds[0]);
     await run;
+  });
+
+  it("aborts the stuck runner and retries when the session answers 409", async () => {
+    const { client } = makeClient(baseConfig, f().port);
+    client.setSession("chat1", "sess-busy");
+    f().messageBehavior = "409-then-resolve";
+    f().responseParts = [{ type: "text", text: "recovered" }];
+    const run = client.sendMessage("chat1", "go");
+    await waitFor(() => f().promptBodies.length >= 2);
+    expect(f().aborted).toEqual(["sess-busy"]);
+    expect(await run).toMatchObject({ content: "recovered" });
+    // The busy session stays bound — the retry reused it instead of
+    // creating a fresh one.
+    expect(client.getSessionId("chat1")).toBe("sess-busy");
+  });
+
+  it("propagates SessionBusyError when the session stays busy", async () => {
+    const { client } = makeClient(baseConfig, f().port);
+    client.setSession("chat1", "sess-busy");
+    f().messageBehavior = "409";
+    await expect(client.sendMessage("chat1", "go")).rejects.toThrow(
+      /Session busy/,
+    );
+    expect(f().aborted).toEqual(["sess-busy"]);
+    expect(f().promptBodies.length).toBe(2);
   });
 
   it("throws the response info.error when the run yields no content", async () => {
@@ -854,6 +655,282 @@ describe("MimoClient permission routing", () => {
     });
     await waitFor(() => f().permissionReplies.length > 0);
     expect(f().permissionReplies).toEqual([{ id: "perm-9", reply: "once" }]);
+    await client.stopEvents();
+  });
+
+  it("notifies onPermissionResolved when the server answers an ask the bot did not", async () => {
+    const { client } = makeClient(baseConfig, f().port);
+    const asked: unknown[] = [];
+    client.onPermissionRequest = (r) => asked.push(r);
+    const resolved: unknown[] = [];
+    client.onPermissionResolved = (r) => resolved.push(r);
+    client.startEvents().catch(() => {});
+    await waitFor(() => f().sseConnections > 0);
+
+    f().pushEvent({
+      type: "permission.asked",
+      properties: {
+        id: "perm-10",
+        permission: "bash",
+        patterns: ["rm -rf"],
+        sessionID: "sess-1",
+      },
+    });
+    // The callback fires after the ask is registered, so it is the signal.
+    await waitFor(() => asked.length > 0);
+
+    // The ask-timeout auto-reject publishes permission.replied with no bot
+    // involvement — the bot must learn so it can expire its buttons.
+    f().pushEvent({
+      type: "permission.replied",
+      properties: {
+        sessionID: "sess-1",
+        requestID: "perm-10",
+        reply: "reject",
+      },
+    });
+    await waitFor(() => resolved.length > 0);
+    expect(resolved[0]).toEqual({
+      requestId: "perm-10",
+      sessionId: "sess-1",
+      reply: "reject",
+    });
+
+    // A replied event for an unknown request (bot already answered it, or a
+    // decision about a session the bot never asked about) stays silent.
+    f().pushEvent({
+      type: "permission.replied",
+      properties: {
+        sessionID: "sess-1",
+        requestID: "perm-unknown",
+        reply: "once",
+      },
+    });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(resolved.length).toBe(1);
+    await client.stopEvents();
+  });
+
+  it("bot replies do not trigger onPermissionResolved", async () => {
+    const { client } = makeClient(baseConfig, f().port);
+    const asked: unknown[] = [];
+    client.onPermissionRequest = (r) => asked.push(r);
+    const resolved: unknown[] = [];
+    client.onPermissionResolved = (r) => resolved.push(r);
+    client.startEvents().catch(() => {});
+    await waitFor(() => f().sseConnections > 0);
+
+    f().pushEvent({
+      type: "permission.asked",
+      properties: {
+        id: "perm-11",
+        permission: "edit",
+        patterns: ["*"],
+        sessionID: "sess-1",
+      },
+    });
+    await waitFor(() => asked.length > 0);
+    await client.replyPermission("perm-11", "once");
+    // Real serve echoes permission.replied for relayed replies too.
+    f().pushEvent({
+      type: "permission.replied",
+      properties: { sessionID: "sess-1", requestID: "perm-11", reply: "once" },
+    });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(resolved).toEqual([]);
+    await client.stopEvents();
+  });
+
+  it("keeps tracking the ask when the bot's reply call fails", async () => {
+    const { client } = makeClient(baseConfig, f().port);
+    const asked: unknown[] = [];
+    client.onPermissionRequest = (r) => asked.push(r);
+    const resolved: unknown[] = [];
+    client.onPermissionResolved = (r) => resolved.push(r);
+    client.startEvents().catch(() => {});
+    await waitFor(() => f().sseConnections > 0);
+
+    f().pushEvent({
+      type: "permission.asked",
+      properties: {
+        id: "perm-12",
+        permission: "bash",
+        patterns: ["*"],
+        sessionID: "sess-1",
+      },
+    });
+    await waitFor(() => asked.length > 0);
+
+    // The fake validates the reply literal and 400s an invalid one — a
+    // transport-level failure must not silently drop the tracked ask.
+    await expect(
+      client.replyPermission("perm-12", "bogus" as never),
+    ).rejects.toThrow();
+
+    // A later server-side resolution is still noticed.
+    f().pushEvent({
+      type: "permission.replied",
+      properties: {
+        sessionID: "sess-1",
+        requestID: "perm-12",
+        reply: "reject",
+      },
+    });
+    await waitFor(() => resolved.length > 0);
+    expect(resolved[0]).toEqual({
+      requestId: "perm-12",
+      sessionId: "sess-1",
+      reply: "reject",
+    });
+    await client.stopEvents();
+  });
+});
+
+// ── server policy (ask timeout + never-ask) ───────────
+
+describe("MimoClient.applyServerPolicy", () => {
+  it("sets the ask timeout and never-ask on the server", async () => {
+    const config: Config = {
+      ...baseConfig,
+      permissionAskTimeoutMs: 60_000,
+      questionNeverAsk: true,
+    };
+    const { client } = makeClient(config, f().port);
+    await client.applyServerPolicy();
+    expect(f().askTimeouts).toEqual([60_000]);
+    expect(f().neverAsk).toEqual([{ enabled: true }]);
+  });
+
+  it("sends null to disable the ask timeout when configured 0", async () => {
+    const config: Config = { ...baseConfig, permissionAskTimeoutMs: 0 };
+    const { client } = makeClient(config, f().port);
+    await client.applyServerPolicy();
+    expect(f().askTimeouts).toEqual([null]);
+  });
+
+  it("skips the ask timeout in skipPermissions mode and never-ask when disabled", async () => {
+    const config: Config = {
+      ...baseConfig,
+      skipPermissions: true,
+      permissionAskTimeoutMs: 60_000,
+      questionNeverAsk: false,
+    };
+    const { client } = makeClient(config, f().port);
+    await client.applyServerPolicy();
+    expect(f().askTimeouts).toEqual([]);
+    expect(f().neverAsk).toEqual([]);
+  });
+
+  it("survives servers without the policy endpoints (pre 0.1.15)", async () => {
+    // A server without the routes answers 404; request() maps 404 to
+    // SessionNotFoundError — applyServerPolicy must swallow it and keep
+    // going, never reject.
+    f().supportsPolicyEndpoints = false;
+    const { client } = makeClient(
+      {
+        ...baseConfig,
+        permissionAskTimeoutMs: 60_000,
+        questionNeverAsk: true,
+      },
+      f().port,
+    );
+    await expect(client.applyServerPolicy()).resolves.toBeUndefined();
+    expect(f().askTimeouts).toEqual([]);
+    expect(f().neverAsk).toEqual([]);
+  });
+
+  it("is re-asserted on setWorkDir against an EXTERNAL server (restart is a no-op there)", async () => {
+    // The regression this pins: managed servers re-apply the policy on the
+    // post-restart SSE reconnect, but an external MIMO_API_URL server does
+    // not restart or drop the stream on a /workdir switch — the policy call
+    // in setWorkDir is the ONLY thing that re-applies there. Deleting it
+    // must fail this test.
+    const externalServer = new MimoServer({
+      ...baseConfig,
+      servePort: f().port,
+      mimoApiUrl: `http://127.0.0.1:${f().port}`,
+    });
+    const config: Config = {
+      ...baseConfig,
+      permissionAskTimeoutMs: 45_000,
+      questionNeverAsk: true,
+    };
+    const externalClient = new MimoClient(config, externalServer);
+    // The fake enforces its expected directory; relax it so the switch to
+    // an arbitrary workdir still records the policy POSTs.
+    f().enforceDirectory = false;
+    await externalClient.setWorkDir("/some/other/dir");
+    expect(f().askTimeouts).toEqual([45_000]);
+    expect(f().neverAsk).toEqual([{ enabled: true }]);
+    f().enforceDirectory = true;
+  });
+
+  it("notifies onPermissionResolved with reply=dropped when /cancel forgets the ask", async () => {
+    // Aborted runs drop pending asks WITHOUT publishing permission.replied;
+    // forgetPendingAsks must still expire the dead Telegram buttons.
+    const { client } = makeClient(baseConfig, f().port);
+    const asked: unknown[] = [];
+    client.onPermissionRequest = (r) => asked.push(r);
+    const resolved: unknown[] = [];
+    client.onPermissionResolved = (r) => resolved.push(r);
+    client.startEvents().catch(() => {});
+    await waitFor(() => f().sseConnections > 0);
+
+    // A run must be registered for abort() to reach the forget path.
+    f().messageBehavior = "hang";
+    const run = client.sendMessage("chat-a", "go");
+    await waitFor(() => f().promptBodies.length > 0);
+    const sessionId = client.getSessionId("chat-a") ?? "";
+    expect(sessionId).not.toBe("");
+
+    f().pushEvent({
+      type: "permission.asked",
+      properties: {
+        id: "perm-13",
+        permission: "bash",
+        patterns: ["*"],
+        sessionID: sessionId,
+      },
+    });
+    await waitFor(() => asked.length > 0);
+
+    const aborted = await client.abort("chat-a");
+    expect(aborted).toBe(true);
+    await waitFor(() => resolved.length > 0);
+    expect(resolved[0]).toEqual({
+      requestId: "perm-13",
+      sessionId,
+      reply: "dropped",
+    });
+    // The hanging prompt request is abandoned (abort() does not cancel an
+    // in-flight fetch; only the run timeout does) — stopEvents tears the
+    // client down; the fake dies in afterEach.
+    void run;
+    await client.stopEvents();
+  });
+
+  it("applies once on connect and does NOT re-POST on transient reconnects (same instance)", async () => {
+    // Dedup protects another client's ask-timeout changes from being
+    // silently reverted when the bot's stream blips. The managed-restart
+    // case is covered by the generation part of the instance key.
+    const config: Config = {
+      ...baseConfig,
+      permissionAskTimeoutMs: 30_000,
+      questionNeverAsk: true,
+    };
+    const { client } = makeClient(config, f().port);
+    client.startEvents().catch(() => {});
+    await waitFor(() => f().sseConnections > 0);
+    await waitFor(() => f().askTimeouts.length > 0);
+    expect(f().askTimeouts).toEqual([30_000]);
+    expect(f().neverAsk).toEqual([{ enabled: true }]);
+
+    // Drop the stream; the client reconnects to the same instance.
+    f().dropSseConnections();
+    await waitFor(() => f().sseConnections >= 2, 5000);
+    await new Promise((r) => setTimeout(r, 100));
+    expect(f().askTimeouts.length).toBe(1);
+    expect(f().neverAsk.length).toBe(1);
     await client.stopEvents();
   });
 });

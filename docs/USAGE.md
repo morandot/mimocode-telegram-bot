@@ -1,6 +1,6 @@
 # MiMoCode Telegram Bot 使用手册
 
-> 基于源码 `src/` 分析，服务端协议对应 MiMoCode v0.1.7+（serve + HTTP + SSE）。
+> 基于源码 `src/` 分析，服务端协议对应 MiMoCode v0.1.15（serve + HTTP + SSE）；旧版服务器可用，但会跳过 ask-timeout / never-ask 集成（启动时告警）。
 
 ---
 
@@ -55,6 +55,8 @@ MIMO_API_URL=http://127.0.0.1:4096     # 连接已有 serve（设置后不再自
 MIMO_SKIP_PERMISSIONS=false            # true=自动放行所有权限（危险）
 MIMO_CLI_PATH=mimo                     # serve 可执行文件路径
 MIMO_RUN_TIMEOUT_MS=300000             # 单次消息墙钟超时（0=禁用）
+MIMO_PERMISSION_ASK_TIMEOUT_MS=120000  # 未应答权限请求的服务器端自动拒绝时限（0=禁用；需 serve >= 0.1.15）
+MIMO_QUESTION_NEVER_ASK=true           # question 工具 never-ask：模型自行决策并说明理由（需 serve >= 0.1.15）
 
 # 控制各事件类型在 Telegram 中的可见性。
 # 取值: full(完整内容) / brief(单行摘要) / hint(仅占位提示) / off(不显示)
@@ -121,7 +123,7 @@ agent 需要执行命令/写文件时，Telegram 出现：
 
 ### 3.8 `/status` — 连接与状态
 
-显示：serve 地址、版本、权限模式（auto-approve / interactive buttons）、会话总数、当前模型与 agent、当前会话的活动时间。
+显示：serve 地址、版本、权限模式（auto-approve / interactive buttons）、ask-timeout（非 auto-approve 时显示）、会话总数、当前模型与 agent、当前会话的活动时间。
 
 ### 3.9 `/model` — 模型管理
 
@@ -177,8 +179,9 @@ agent 需要执行命令/写文件时，Telegram 出现：
 |------|------|
 | `MIMO_SKIP_PERMISSIONS=false`（默认） | 权限请求 → Telegram inline 按钮审批 |
 | `MIMO_SKIP_PERMISSIONS=true` | 全部自动放行（等同 `--dangerously-skip-permissions`） |
+| `MIMO_PERMISSION_ASK_TIMEOUT_MS=120000`（默认） | 用户超时未点击时，服务器自动拒绝该请求（模型被告知这是超时保护、并非用户拒绝），bot 把过期按钮替换为失效提示；`0`=不限时 |
 
-> 重要：MiMoCode v0.1.5+ 的 headless 模式对无响应的权限请求**自动拒绝**。若在 bot 环境设置了 `MIMOCODE_DANGEROUSLY_SKIP_PERMISSIONS=1`，会绕过 bot 的按钮审批直接放行——两者不要同时使用。
+> 服务器默认对无人应答的权限请求**无限等待**（ask-timeout 为 `null`）。bot 启动、`/workdir` 切换和每次事件流重连时都会通过 `POST /permission/ask-timeout` 重新施加 `MIMO_PERMISSION_ASK_TIMEOUT_MS`（该状态是 instance 级、进程重启即失效）。若在 bot 环境设置了 `MIMOCODE_DANGEROUSLY_SKIP_PERMISSIONS=1`，会绕过按钮审批直接放行——两者不要同时使用。
 
 ### 4.4 事件可见性控制
 

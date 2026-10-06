@@ -53,6 +53,15 @@ console.log(`  Allowed users: ${config.allowedUserIds.join(", ")}`);
 console.log(
   `  Permissions: ${config.skipPermissions ? "auto-approve (dangerous)" : "interactive buttons"}`,
 );
+if (!config.skipPermissions) {
+  console.log(
+    `  Ask timeout: ${
+      config.permissionAskTimeoutMs > 0
+        ? `${Math.round(config.permissionAskTimeoutMs / 1000)}s (unanswered asks auto-reject)`
+        : "disabled (unanswered asks wait indefinitely)"
+    }`,
+  );
+}
 
 console.log("\n  Registering bot commands...");
 const cmdResult = await bot.api.setMyCommands([

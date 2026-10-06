@@ -7,7 +7,7 @@ Telegram bot client for [MiMoCode](https://mimo.xiaomi.com/mimocode) — control
 The bot spawns a local `mimo serve` (or connects to an existing one via `MIMO_API_URL`) and talks to it over HTTP + SSE:
 
 - Every chat message becomes a session prompt; results stream back as events and are formatted for Telegram.
-- **Permission requests arrive as inline buttons** (✅ allow once / ⚡ always allow / ❌ reject) unless `MIMO_SKIP_PERMISSIONS=true`.
+- **Permission requests arrive as inline buttons** (✅ allow once / ⚡ always allow / ❌ reject) unless `MIMO_SKIP_PERMISSIONS=true`. Unanswered asks auto-reject after `MIMO_PERMISSION_ASK_TIMEOUT_MS` (default 2 min) so a run never hangs waiting for a tap — the model is told it was a timeout, not your denial.
 - Sessions persist server-side (SQLite), so they survive bot and server restarts.
 
 ## Security
@@ -24,7 +24,7 @@ Never share your bot token. The bot binds `mimo serve` to loopback only; set `MI
 ### Prerequisites
 
 - [Node.js](https://nodejs.org/) >= 18 or [Bun](https://bun.sh/)
-- [MiMoCode](https://mimo.xiaomi.com/mimocode/install) installed (`npm install -g @mimo-ai/cli`, v0.1.7+)
+- [MiMoCode](https://mimo.xiaomi.com/mimocode/install) installed (`npm install -g @mimo-ai/cli`, v0.1.15 recommended — older servers work but skip the permission ask-timeout and never-ask integrations)
 - A Telegram Bot Token (get from [@BotFather](https://t.me/BotFather))
 
 ### 1. Get Your Telegram Bot Token
@@ -51,7 +51,7 @@ cp .env.example .env
 bun run start
 ```
 
-The bot starts `mimo serve` automatically on startup (default port 4096) and shuts it down on exit.
+The bot starts `mimo serve` automatically on startup (default port 4096; set via `MIMO_SERVE_PORT`) and shuts it down on exit. If you run `mimo serve` yourself instead — note that since MiMoCode 0.1.15 a server without `--port` binds an OS-assigned random port; pass `--port` explicitly so `MIMO_API_URL` can point at it.
 
 ### 4. Configuration
 
@@ -67,6 +67,8 @@ MIMO_WORK_DIR=/path/to/your/project
 MIMO_SERVE_PORT=4096
 MIMO_API_URL=http://127.0.0.1:4096   # connect to an existing server instead
 MIMO_SKIP_PERMISSIONS=false          # true → auto-approve everything (dangerous)
+MIMO_PERMISSION_ASK_TIMEOUT_MS=120000 # unanswered permission asks auto-reject after 2 min
+MIMO_QUESTION_NEVER_ASK=true         # question tool auto-resolves headless (requires serve >= 0.1.15)
 ```
 
 ### 5. Start Chatting

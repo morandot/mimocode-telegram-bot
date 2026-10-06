@@ -4,9 +4,14 @@
 //   bun tests/integration.ts
 //   MIMO_SKIP_REAL_PROMPT=1 bun tests/integration.ts   # skip paid LLM prompts
 
+import fs from "node:fs";
 import { checkAuth, sanitizeError } from "../src/bot.js";
 import type { Config } from "../src/config.js";
 import { MimoClient, MimoServer, type SendMessageOpts } from "../src/mimo.js";
+
+// spawn() fails with ENOENT when the serve cwd does not exist (same
+// creation the e2e-real harness does).
+fs.mkdirSync("/tmp/mimocode-test", { recursive: true });
 
 const config: Config = {
   telegramToken: "test-token",
@@ -18,6 +23,8 @@ const config: Config = {
   servePort: 4123,
   mimoCliPath: process.env.MIMO_CLI_PATH ?? "mimo",
   runTimeoutMs: 120_000,
+  permissionAskTimeoutMs: 0,
+  questionNeverAsk: false,
   showText: "full",
   showReasoning: "off",
   showToolUse: "off",

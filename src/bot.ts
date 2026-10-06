@@ -208,6 +208,43 @@ export function shouldFallbackToDocument(chunkCount: number): boolean {
   return chunkCount > DOCUMENT_FALLBACK_THRESHOLD;
 }
 
+/** Pending permission prompt tracked by its callback token. */
+export type PermissionTokenEntry = {
+  requestId: string;
+  ts: number;
+  chatId: string;
+  label: string;
+  /** Set once the prompt message is actually sent; needed to strip the
+   *  keyboard when the ask is resolved without the bot. */
+  messageId?: number;
+  /**
+   * Expiry that fired before the prompt send completed. The entry stays in
+   * the map so the buttons can still be stripped when the message finally
+   * arrives — otherwise a dead prompt would stay tappable forever.
+   */
+  expireReason?: string;
+};
+
+/**
+ * Which permission prompts the backstop sweeper considers expired at `now`
+ * (10-minute TTL). A prompt whose ask vanished without any resolution event
+ * (SSE gap, lost echo) is the only thing this catches — the server-side ask
+ * timeout resolves tracked asks long before the TTL. Pure so the rule itself
+ * can fail a test; deleting the sweep's expiry call would otherwise ship
+ * silently.
+ */
+export function expiredPermissionTokens(
+  tokens: Map<string, PermissionTokenEntry>,
+  now: number,
+  ttlMs = 10 * 60_000,
+): string[] {
+  const expired: string[] = [];
+  for (const [token, entry] of tokens) {
+    if (now - entry.ts > ttlMs) expired.push(token);
+  }
+  return expired;
+}
+
 /**
  * Build the plain-text body for the document fallback: strip Telegram HTML
  * tags from each chunk and rejoin with a blank line so paragraphs survive.
@@ -253,8 +290,57 @@ export function createBot(
   // ── Interactive permission approval ──────────────────
   // Telegram callback_data is limited to 64 bytes, so pending permission
   // request ids are mapped to short tokens. Entries live in memory; a bot
-  // restart drops them (the server eventually times out unanswered asks).
-  const permissionTokens = new Map<string, { requestId: string; ts: number }>();
+  // restart drops them (the server ask timeout eventually resolves them).
+  const permissionTokens = new Map<string, PermissionTokenEntry>();
+
+  /**
+   * Remove the buttons from a prompt the user can no longer act on and say
+   * why. Best-effort: the prompt message may be old (>48h) or already gone.
+   */
+  function expirePermissionPrompt(
+    token: string,
+    entry: PermissionTokenEntry,
+    reason: string,
+  ): void {
+    if (entry.messageId === undefined) {
+      // Message not sent yet — remember the expiry; the send callback strips
+      // the keyboard (and notices) as soon as the message id exists.
+      entry.expireReason = reason;
+      return;
+    }
+    permissionTokens.delete(token);
+    bot.api
+      .editMessageReplyMarkup(entry.chatId, entry.messageId, {
+        reply_markup: new InlineKeyboard(),
+      })
+      .catch(() => {});
+    bot.api
+      .sendMessage(
+        entry.chatId,
+        `🔐 权限请求已失效：<code>${escapeHtml(entry.label)}</code> — ${reason}`,
+        { parse_mode: "HTML" },
+      )
+      .catch(() => {});
+  }
+
+  /**
+   * Wording for a resolution the bot did not relay. permission.replied
+   * carries no reason discriminator, and the ask timeout may be configured
+   * elsewhere (external servers), so a reject is never claimed to be a
+   * timeout — the model-side feedback (upstream's CorrectedError) already
+   * tells the agent whether it was auto-rejected.
+   */
+  function resolutionReason(reply: string): string {
+    if (reply === "dropped") {
+      // The run was aborted or its session cleared; the server drops such
+      // asks without publishing permission.replied.
+      return "任务已结束，请求未被处理。";
+    }
+    if (reply === "reject") {
+      return "已被拒绝（超时自动拒绝，或在其他客户端处理）。";
+    }
+    return `已在服务端处理（${escapeHtml(reply)}）。`;
+  }
 
   function sendPermissionPrompt(request: PermissionRequest) {
     const chatId = mimo.getChatIdForSession(request.sessionId);
@@ -266,17 +352,20 @@ export function createBot(
     }
     // CSPRNG token (callback_data is limited to 64 bytes).
     const token = randomBytes(6).toString("base64url");
-    permissionTokens.set(token, {
+    const patternText = escapeHtml(request.patterns.join(", ") || "*");
+    const permissionText = escapeHtml(request.permission);
+    const entry: PermissionTokenEntry = {
       requestId: request.requestId,
       ts: Date.now(),
-    });
+      chatId,
+      label: `${request.permission} (${request.patterns.join(", ") || "*"})`,
+    };
+    permissionTokens.set(token, entry);
     const kb = new InlineKeyboard()
       .text("✅ 允许一次", `perm:${token}:once`)
       .text("⚡ 总是允许", `perm:${token}:always`)
       .row()
       .text("❌ 拒绝", `perm:${token}:reject`);
-    const patternText = escapeHtml(request.patterns.join(", ") || "*");
-    const permissionText = escapeHtml(request.permission);
     bot.api
       .sendMessage(
         chatId,
@@ -286,17 +375,56 @@ export function createBot(
           reply_markup: kb,
         },
       )
-      .catch(() => {});
+      .then((sent) => {
+        // The entry may have expired while the send was in flight (ask
+        // timeout, /cancel, another client) — apply the pending expiry now
+        // the message id exists so no dead keyboard survives.
+        if (permissionTokens.get(token) === entry) {
+          entry.messageId = sent.message_id;
+          if (entry.expireReason !== undefined) {
+            expirePermissionPrompt(token, entry, entry.expireReason);
+          }
+        }
+      })
+      .catch(() => {
+        // Prompt never arrived; nothing to expire, drop the tracking.
+        if (permissionTokens.get(token) === entry) {
+          permissionTokens.delete(token);
+        }
+      });
   }
 
-  // Sweep stale permission tokens (10 min TTL) every now and then.
-  const permissionSweeper = setInterval(() => {
-    const now = Date.now();
-    for (const [key, entry] of permissionTokens) {
-      if (now - entry.ts > 10 * 60_000) permissionTokens.delete(key);
+  // Backstop for prompts whose ask vanished without any resolution event
+  // (SSE gaps, lost echoes). The server-side ask timeout normally resolves
+  // things long before this. Exported through createBot's return value so
+  // the wiring can be exercised without waiting a real 10 minutes.
+  function sweepExpiredPermissions(now: number): number {
+    const expired = expiredPermissionTokens(permissionTokens, now);
+    for (const token of expired) {
+      const entry = permissionTokens.get(token);
+      if (!entry) continue;
+      expirePermissionPrompt(token, entry, "长时间未处理，已过期。");
+      permissionTokens.delete(token);
     }
-  }, 60_000);
+    return expired.length;
+  }
+  const permissionSweeper = setInterval(
+    () => sweepExpiredPermissions(Date.now()),
+    60_000,
+  );
   permissionSweeper.unref?.();
+
+  // Asks resolved without the bot (ask timeout, another client, aborted run)
+  // get their dead buttons stripped and an expiry notice. Asks the bot
+  // already answered are untracked in replyPermission before the round trip,
+  // so the server's permission.replied echo never lands here.
+  mimo.onPermissionResolved = (resolved) => {
+    for (const [token, entry] of permissionTokens) {
+      if (entry.requestId !== resolved.requestId) continue;
+      expirePermissionPrompt(token, entry, resolutionReason(resolved.reply));
+      return;
+    }
+  };
 
   mimo.onPermissionRequest = sendPermissionPrompt;
 
@@ -354,7 +482,9 @@ export function createBot(
     bot.api.sendChatAction(chatId, "typing").catch(typingWarn);
 
     try {
+      const sawAnyEvent = { value: false };
       const onEvent = (event: Record<string, unknown>) => {
+        sawAnyEvent.value = true;
         const evType = event.type as string | undefined;
         if (!evType) return;
         let v = getVerbosity(evType, config);
@@ -396,7 +526,23 @@ export function createBot(
       };
       const result = await mimo.sendMessage(chatId, text, mergedOpts);
 
-      if (!result.content || config.showText === "off") {
+      if (!result.content) {
+        // A run can complete with no parts, no info.error and no
+        // session.error at all — observed on serve 0.1.15 when the
+        // configured provider is dead (e.g. the MiMo free API sunset).
+        // Without a reply the user sees typing, then nothing. When at least
+        // one event arrived the run visibly did something (tool output
+        // etc.), so stay quiet there.
+        if (!sawAnyEvent.value) {
+          await ctx
+            .reply(
+              "mimo returned an empty response. The model/provider may be unavailable — try /model, or check the server logs.",
+            )
+            .catch(() => {});
+        }
+        return;
+      }
+      if (config.showText === "off") {
         return;
       }
       if (config.showText === "full") {
@@ -621,6 +767,15 @@ export function createBot(
       `Server: <code>${server.url}</code>`,
       `Version: ${version}`,
       `Permissions: ${config.skipPermissions ? "auto-approve" : "interactive buttons"}`,
+      ...(config.skipPermissions
+        ? []
+        : [
+            `Ask timeout: ${
+              config.permissionAskTimeoutMs > 0
+                ? `${Math.round(config.permissionAskTimeoutMs / 1000)}s`
+                : "off"
+            }`,
+          ]),
       `Sessions: ${sessionList.length}`,
       `Model: <code>${model ?? "default"}</code>`,
       `Agent: <code>${agent}</code>`,
@@ -801,8 +956,10 @@ export function createBot(
     if (!checkAuth(ctx, config)) return;
     const chatId = String(ctx.chat.id);
 
+    // ctx.match is "" (not undefined) for a bare /delete — treat it as
+    // absent so the bound session is the default target.
     const sessionId = ctx.match?.trim();
-    const target = sessionId ?? mimo.getSessionId(chatId);
+    const target = sessionId ? sessionId : mimo.getSessionId(chatId);
     if (!target) {
       await ctx.reply("No active session to delete.");
       return;
@@ -1215,5 +1372,7 @@ export function createBot(
     console.error("Bot error:", err);
   });
 
-  return { bot, client: mimo, server };
+  // sweepExpiredPermissions is a test seam for the backstop sweeper interval
+  // (index.ts ignores it); the interval itself calls the exact same function.
+  return { bot, client: mimo, server, sweepExpiredPermissions };
 }

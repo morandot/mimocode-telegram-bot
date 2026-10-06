@@ -60,6 +60,22 @@ export type Config = {
    * /cancel's.
    */
   readonly runTimeoutMs: number;
+  /**
+   * Server-side timeout (ms) for unanswered permission asks. When the user
+   * never taps a permission button, the server auto-rejects it after this
+   * duration so the run continues (or fails with a visible cause) instead of
+   * hanging until runTimeoutMs. 0 disables the server-side timeout (asks
+   * then wait indefinitely and only runTimeoutMs rescues the run).
+   * Requires serve >= 0.1.15 (POST /permission/ask-timeout).
+   */
+  readonly permissionAskTimeoutMs: number;
+  /**
+   * Enable the server's question never-ask mode: the question tool stays
+   * visible but auto-resolves with a directive telling the model to decide
+   * on its own (headless). Belt-and-braces next to the per-session
+   * `question: deny` rule; needs serve >= 0.1.15 (POST /question/never-ask).
+   */
+  readonly questionNeverAsk: boolean;
   readonly showText: Verbosity;
   readonly showReasoning: Verbosity;
   readonly showToolUse: Verbosity;
@@ -115,6 +131,25 @@ export function loadConfig(): Config {
     );
   }
 
+  // Non-negative-integer millisecond env var. Unset/empty → fallback;
+  // whitespace-only is rejected by the trim check (Number would coerce to 0).
+  const parseMs = (key: string, fallback: number): number => {
+    const raw = process.env[key];
+    const trimmed = raw?.trim();
+    if (trimmed === undefined || trimmed === "") return fallback;
+    const value = Number(trimmed);
+    if (!Number.isInteger(value) || value < 0 || Number.isNaN(value)) {
+      throw new Error(
+        `${key} must be a non-negative integer number of milliseconds (got "${raw}"). Use 0 to disable.`,
+      );
+    }
+    return value;
+  };
+  const permissionAskTimeoutMs = parseMs(
+    "MIMO_PERMISSION_ASK_TIMEOUT_MS",
+    120_000,
+  );
+
   return {
     telegramToken: env("TELEGRAM_BOT_TOKEN"),
     allowedUserIds,
@@ -129,6 +164,8 @@ export function loadConfig(): Config {
     servePort,
     mimoCliPath: env("MIMO_CLI_PATH", "mimo"),
     runTimeoutMs,
+    permissionAskTimeoutMs,
+    questionNeverAsk: envBool("MIMO_QUESTION_NEVER_ASK", true),
     showText: envVerbosity("MIMO_SHOW_TEXT", "full"),
     showReasoning: envVerbosity("MIMO_SHOW_REASONING", "off"),
     showToolUse: envVerbosity("MIMO_SHOW_TOOL_USE", "off"),

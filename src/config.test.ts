@@ -76,6 +76,8 @@ describe("isAllowed", () => {
     servePort: 4096,
     mimoCliPath: "mimo",
     runTimeoutMs: 0,
+    permissionAskTimeoutMs: 0,
+    questionNeverAsk: false,
     showText: "full",
     showReasoning: "off",
     showToolUse: "off",
@@ -246,6 +248,59 @@ describe("loadConfig", () => {
   it("rejects fractional MIMO_RUN_TIMEOUT_MS (must be integer ms)", () => {
     process.env.MIMO_RUN_TIMEOUT_MS = "1.5";
     expect(() => loadConfig()).toThrow("MIMO_RUN_TIMEOUT_MS");
+  });
+
+  it("defaults permissionAskTimeoutMs to 120s", () => {
+    delete process.env.MIMO_PERMISSION_ASK_TIMEOUT_MS;
+    const config = loadConfig();
+    expect(config.permissionAskTimeoutMs).toBe(120_000);
+  });
+
+  it("parses MIMO_PERMISSION_ASK_TIMEOUT_MS", () => {
+    process.env.MIMO_PERMISSION_ASK_TIMEOUT_MS = "60000";
+    const config = loadConfig();
+    expect(config.permissionAskTimeoutMs).toBe(60_000);
+  });
+
+  it("0 disables the server-side ask timeout", () => {
+    process.env.MIMO_PERMISSION_ASK_TIMEOUT_MS = "0";
+    const config = loadConfig();
+    expect(config.permissionAskTimeoutMs).toBe(0);
+  });
+
+  it("rejects non-numeric MIMO_PERMISSION_ASK_TIMEOUT_MS", () => {
+    process.env.MIMO_PERMISSION_ASK_TIMEOUT_MS = "abc";
+    expect(() => loadConfig()).toThrow("MIMO_PERMISSION_ASK_TIMEOUT_MS");
+  });
+
+  it("rejects fractional MIMO_PERMISSION_ASK_TIMEOUT_MS", () => {
+    process.env.MIMO_PERMISSION_ASK_TIMEOUT_MS = "1.5";
+    expect(() => loadConfig()).toThrow("MIMO_PERMISSION_ASK_TIMEOUT_MS");
+  });
+
+  it("treats whitespace-only MIMO_PERMISSION_ASK_TIMEOUT_MS as unset (default)", () => {
+    // Number("   ") coerces to 0, which would silently DISABLE the timeout;
+    // parseMs must reject the ambiguity the same way MIMO_RUN_TIMEOUT_MS does.
+    process.env.MIMO_PERMISSION_ASK_TIMEOUT_MS = "   ";
+    const config = loadConfig();
+    expect(config.permissionAskTimeoutMs).toBe(120_000);
+  });
+
+  it("rejects negative MIMO_PERMISSION_ASK_TIMEOUT_MS", () => {
+    process.env.MIMO_PERMISSION_ASK_TIMEOUT_MS = "-1";
+    expect(() => loadConfig()).toThrow("MIMO_PERMISSION_ASK_TIMEOUT_MS");
+  });
+
+  it("defaults questionNeverAsk to enabled", () => {
+    delete process.env.MIMO_QUESTION_NEVER_ASK;
+    const config = loadConfig();
+    expect(config.questionNeverAsk).toBe(true);
+  });
+
+  it("MIMO_QUESTION_NEVER_ASK=false disables never-ask", () => {
+    process.env.MIMO_QUESTION_NEVER_ASK = "false";
+    const config = loadConfig();
+    expect(config.questionNeverAsk).toBe(false);
   });
 
   it("trims surrounding whitespace from MIMO_RUN_TIMEOUT_MS", () => {
