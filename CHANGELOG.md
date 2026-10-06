@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.3.1 - 2026-10-06
+
+### Compatibility (serve 0.1.10 → 0.1.15, re-verified against upstream `main`)
+
+- Verified against a live serve 0.1.15 and the current upstream source: all endpoints the bot uses are unchanged; new protocol behaviours are handled (see fixes).
+- 409 BusyError: serve >= 0.1.15 rejects a prompt on a busy session runner instead of queueing. The bot now aborts the stuck runner and retries once before surfacing a clear error.
+- 403 directory guard: serve >= 0.1.15 rejects `?directory=` targets outside the server's working directory. External-server (`MIMO_API_URL`) mismatches now produce an explanatory error instead of a bare status code.
+- Whitespace-only prompt responses: a failed run can answer 200 with keep-alive spaces (or nothing) while the cause travels via SSE `session.error` / `info.error`. The client no longer dies with a JSON parse error and always surfaces the actual cause.
+- Work directories are resolved to their real path (`/tmp` → `/private/tmp` on macOS). The server keys sessions under the resolved path, so a symlinked `MIMO_WORK_DIR` previously made `/sessions` and `/status` report zero sessions.
+
+### Features
+
+- **Permission ask timeout.** Unanswered permission buttons no longer hang the run. The bot configures the server's `POST /permission/ask-timeout` endpoint (`MIMO_PERMISSION_ASK_TIMEOUT_MS`, default 120000ms; 0 disables), so an ask the user never taps is auto-rejected server-side and the model is told it was a safety timeout rather than an explicit denial. The policy is applied once per server instance and re-applied after a crash restart or `/workdir` switch (it is instance-scoped runtime state), without re-POSTing on transient reconnects that would clobber another client's setting. When the server resolves an ask the bot did not relay — or an abort drops it — the bot strips the dead Telegram buttons and sends an expiry notice. The ask-timeout configuration is skipped in `MIMO_SKIP_PERMISSIONS=true` mode.
+- **Question-tool never-ask mode.** The bot also enables `POST /question/never-ask`, a defence-in-depth complement to the existing per-session `question: deny` rule: if the model still routes a decision through the question tool, the server resolves it headless with a directive telling the model to pick the best option itself. Applies regardless of the permission mode. Optional (`MIMO_QUESTION_NEVER_ASK`, default true).
+- Both are best-effort: on a server without these endpoints the policy call warns and continues; the bot still starts and serves traffic.
+- `/status` now reports the configured ask timeout alongside the permission mode.
+
+### Documentation
+
+- Version guidance corrected: 0.1.15 is the tested target. The bot's recovery paths (409 busy, whitespace-heartbeat responses, the directory guard) are 0.1.15 behaviours; on older servers the optional policy calls degrade with a warning instead of failing.
+- A bare `mimo serve` no longer binds 4096 by default — the preference was removed upstream. Manual server instructions now require `--port`.
+- New env vars documented in README, `.env.example`, and `docs/USAGE.md`.
+- AGENTS.md records the verified facts and why the prompt path stays on the synchronous `/message` rather than switching to the new `prompt_async` (SSE completion is only published for the main agent, and `session.idle` is deprecated).
+
+### Fixes
+
+- `/delete` without arguments now falls back to the current session as documented (`ctx.match` is an empty string, not undefined, so the `??` fallback never fired).
+- A run that completes totally silent (no content, no events — observed when a provider dies, e.g. the MiMo free-API sunset) now replies with a diagnostic instead of leaving the user with typing, then nothing.
+
+### Tests
+
+- 267 tests, including two end-to-end suites driven through the real createBot()/MimoClient stack against a protocol-faithful serve 0.1.15 stand-in (`src/testing/fake-mimo-serve.ts`): Telegram update → command routing → mimo call → reply for the session/chat/model/agent commands, permission button round-trips, server-side ask resolution (button-strip + expiry notice), abort/cancel dropping asks, policy application (ask timeout + never-ask) on connect, per-instance dedup, `/workdir` re-assertion against external servers, pre-0.1.15 degradation (missing endpoints), SSE reconnect, timeout disconnects, whitespace-heartbeat responses, real captured 0.1.15 event shapes.
+- `bun tests/e2e-real.ts`: 12 checks against a live serve (health/semver, symlinked-workdir resolution, session lifecycle, 403 guard, 404 mapping, `POST/GET /permission/ask-timeout` body round-trip including `null`, `POST/GET /question/never-ask` round-trip, `applyServerPolicy` against the real server, SSE framing, prompt-failure surfacing; optional real-prompt check via `MIMO_TEST_MODEL`).
+
 ## 0.3.0 - 2026-08-07
 
 ### Breaking Changes
