@@ -22,8 +22,10 @@ import {
   MimoClient,
   MimoServer,
   parseSse,
+  ReceiptNotFoundError,
   resolveRealPath,
   SessionBusyError,
+  SessionNotFoundError,
   TaskCancelledError,
   toRunEvent,
 } from "./mimo.js";
@@ -88,7 +90,9 @@ describe("directory guard", () => {
     client.setSession("chat1", "sess-existing");
     const run = client.sendMessage("chat1", "hi");
     await waitFor(() => fake.promptBodies.length > 0);
-    await client.abort("chat1");
+    // The abort may land before the server acknowledges the prompt, which is
+    // a legitimate rejection; this test only cares about the request URLs.
+    await client.abort("chat1").catch(() => {});
     await run.catch(() => {});
     await client.listSessions();
     await client.listAgents();
@@ -352,10 +356,28 @@ describe("durable queued prompts", () => {
   it("does not resubmit when a receipt disappears", async () => {
     fake.queuedReceipt = null;
     await expect(client.sendMessage("queued-chat", "input")).rejects.toThrow(
-      "Could not get queued task result",
+      ReceiptNotFoundError,
     );
     expect(fake.promptBodies).toHaveLength(1);
     expect(fake.sessionCreates).toBe(0);
+  });
+
+  it("reports a missing session when the session itself is gone", async () => {
+    const sessionId = await client.createSession("gone");
+    fake.queuedReceipt = null;
+    // The receipt 404 is ambiguous; only a missing session makes it a
+    // SessionNotFoundError, so callers never report a live session as deleted.
+    fake.sessions.delete(sessionId);
+    client.setSession("queued-chat", sessionId);
+    // The wait path wraps both cases; the point is that this one is NOT
+    // classified as a missing receipt.
+    await expect(client.sendMessage("queued-chat", "input")).rejects.toThrow(
+      "Could not get queued task result",
+    );
+    // The guard path keeps the real type so /delete can treat it as gone.
+    await expect(client.requireConfirmedSession(sessionId)).rejects.toThrow(
+      SessionNotFoundError,
+    );
   });
 
   it("recovers a transient receipt error without resubmitting the prompt", async () => {
@@ -389,6 +411,47 @@ describe("durable queued prompts", () => {
     expect(await timeoutClient.abort("queued-chat")).toBe(false);
   });
 
+  for (const behavior of ["drop", "202-then-drop"] as const) {
+    it(`keeps tracking work whose admission was never confirmed (${behavior})`, async () => {
+      client.setSession("queued-chat", "ses_queued");
+      fake.messageBehavior = behavior;
+      await expect(
+        client.sendMessage("queued-chat", "input"),
+      ).rejects.toThrow();
+      // The prompt left the client but the server may have accepted it, so
+      // the session must stay locked and /cancel must still reach it.
+      expect(client.hasUnconfirmedTurns()).toBe(true);
+      await expect(
+        client.requireConfirmedSession("ses_queued"),
+      ).rejects.toThrow("MiMo may still run it");
+      expect(await client.abort("queued-chat")).toBe(true);
+      expect(fake.aborted).toEqual(["ses_queued"]);
+      expect(client.hasUnconfirmedTurns()).toBe(false);
+    });
+  }
+
+  it("refuses a workdir switch while a queued task is unconfirmed", async () => {
+    const timeoutClient = new MimoClient(
+      { ...config, runTimeoutMs: 150 },
+      server,
+    );
+    timeoutClient.setSession("queued-chat", "ses_queued");
+    fake.queuedReceipt = { state: "accepted" };
+    await expect(
+      timeoutClient.sendMessage("queued-chat", "input"),
+    ).rejects.toThrow("Timed out");
+
+    await expect(timeoutClient.setWorkDir("/tmp/other-dir")).rejects.toThrow(
+      "Use /cancel before switching the workspace",
+    );
+    // The guard runs before the managed restart, so nothing moved.
+    expect(timeoutClient.getWorkDir()).toBe(resolveRealPath(WORKDIR));
+    expect(timeoutClient.hasUnconfirmedTurns()).toBe(true);
+
+    await timeoutClient.abort("queued-chat");
+    expect(timeoutClient.hasUnconfirmedTurns()).toBe(false);
+  });
+
   it("does not abort other work once a timed-out receipt has settled", async () => {
     const timeoutClient = new MimoClient(
       { ...config, runTimeoutMs: 150 },
@@ -401,6 +464,24 @@ describe("durable queued prompts", () => {
     fake.queuedReceipt = { state: "settled", outcome: "success" };
     expect(await timeoutClient.abort("queued-chat")).toBe(false);
     expect(fake.aborted).toEqual([]);
+  });
+
+  it("aborts a live session when its queued receipt disappears", async () => {
+    const timeoutClient = new MimoClient(
+      { ...config, runTimeoutMs: 150 },
+      server,
+    );
+    timeoutClient.setSession("queued-chat", "ses_queued");
+    fake.sessions.set("ses_queued", { title: "Live" });
+    await expect(
+      timeoutClient.sendMessage("queued-chat", "input"),
+    ).rejects.toThrow("Timed out");
+
+    fake.queuedReceipt = null;
+    expect(await timeoutClient.abort("queued-chat")).toBe(true);
+    expect(fake.aborted).toEqual(["ses_queued"]);
+    expect(timeoutClient.hasUnconfirmedTurns()).toBe(false);
+    expect(fake.sessions.has("ses_queued")).toBe(true);
   });
 
   it("keeps waiting for admission when cancellation cannot yet be confirmed", async () => {

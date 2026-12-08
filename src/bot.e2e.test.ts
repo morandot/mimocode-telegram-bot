@@ -338,18 +338,58 @@ describe("chat flow", () => {
         fake.requestLog.some((request) => request.method === "DELETE"),
       ).toBe(false);
 
+      // /cancel is the only way out of an unconfirmed turn, so it must abort
+      // the session and clear the lock for BOTH outcomes.
       await update("/cancel");
-      if (acknowledgementDelay) {
-        expect(String(replies().at(-1)?.payload.text)).toContain(protection);
-        expect(fake.aborted).toEqual([]);
-      } else {
-        expect(String(replies().at(-1)?.payload.text)).toBe("Task cancelled.");
-        expect(fake.aborted).toEqual(["sess-original"]);
-        await update("/new");
-        expect(fake.sessions.has("sess-original")).toBe(false);
-      }
+      expect(String(replies().at(-1)?.payload.text)).toBe("Task cancelled.");
+      expect(fake.aborted).toEqual(["sess-original"]);
+      await update("/new");
+      expect(fake.sessions.has("sess-original")).toBe(false);
     });
   }
+
+  it("does not report a live session as deleted when its receipt is gone", async () => {
+    const timeoutConfig = { ...config, runTimeoutMs: 150 };
+    const timeoutClient = new MimoClient(timeoutConfig, server);
+    const created = createBot(timeoutConfig, { server, client: timeoutClient });
+    const calls = interceptTelegramApi(created.bot);
+    const update = (text: string) =>
+      created.bot.handleUpdate(textUpdate(text) as never);
+    const replies = () => calls.filter((call) => call.method === "sendMessage");
+    await created.bot.init();
+    fake.sessions.set("sess-live", { title: "Live" });
+    timeoutClient.setSession("555", "sess-live");
+    fake.messageBehavior = "queued";
+    fake.queuedReceipt = { state: "accepted" };
+
+    await update("queued work");
+    await waitFor(() =>
+      replies().some((call) => String(call.payload.text).startsWith("Error:")),
+    );
+
+    // The queue entry vanished while the session lives on: neither /delete nor
+    // /new may claim the session is gone.
+    fake.queuedReceipt = null;
+    for (const command of ["/delete sess-live", "/new"]) {
+      const before = replies().length;
+      await update(command);
+      await waitFor(() => replies().length > before);
+      const reply = String(replies().at(-1)?.payload.text);
+      expect(reply).not.toContain("Session deleted");
+      expect(reply).not.toContain("Session cleared");
+      expect(reply).toContain("receipt is gone");
+    }
+    expect(fake.sessions.has("sess-live")).toBe(true);
+    expect(fake.requestLog.some((request) => request.method === "DELETE")).toBe(
+      false,
+    );
+    expect(timeoutClient.getSessionId("555")).toBe("sess-live");
+
+    await update("/cancel");
+    expect(String(replies().at(-1)?.payload.text)).toBe("Task cancelled.");
+    expect(fake.aborted).toEqual(["sess-live"]);
+    expect(timeoutClient.hasUnconfirmedTurns()).toBe(false);
+  });
 
   it("surfaces a mimo failure as a sanitized Error reply", async () => {
     fake.messageBehavior = "model-error";

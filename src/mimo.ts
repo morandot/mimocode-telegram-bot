@@ -75,6 +75,18 @@ export class SessionBusyError extends Error {
   }
 }
 
+/**
+ * Thrown when the receipt route answers 404 but the session itself still
+ * exists. A vanished receipt means the queue entry is gone; it does NOT
+ * prove the session was deleted, so callers must not treat it as such.
+ */
+export class ReceiptNotFoundError extends Error {
+  constructor(receiptId: string) {
+    super(`Queue receipt not found: ${receiptId}`);
+    this.name = "ReceiptNotFoundError";
+  }
+}
+
 export class TaskCancelledError extends Error {
   constructor() {
     super("Task cancelled");
@@ -458,10 +470,17 @@ type QueuedTurn = {
   target: RequestTarget;
   abortRequest?: Promise<void>;
 };
-type UnconfirmedTurn = QueuedTurn | { kind: "unknown"; sessionId: string };
+type UnconfirmedTurn =
+  | QueuedTurn
+  | {
+      kind: "unknown";
+      sessionId: string;
+      target: RequestTarget;
+      abortRequest?: Promise<void>;
+    };
 
 const UNKNOWN_ADMISSION =
-  "MiMo may still run it. Check the session in MiMo Code before restarting the bot.";
+  "MiMo may still run it. Use /cancel to stop the session, or check it in MiMo Code.";
 
 type PromptMessage = {
   info?: {
@@ -559,6 +578,10 @@ export class MimoClient {
    * directory takes effect; the event stream reconnects automatically.
    */
   async setWorkDir(workDir: string): Promise<void> {
+    // A managed restart terminates running work, and an external server keeps
+    // running it in the old directory. Either way the tracked receipts stop
+    // describing reality, so refuse while any outcome is unconfirmed.
+    await this.assertNoUnconfirmedTurns("switching the workspace");
     const reconnect = this.eventController !== null;
     await this.stopEvents();
     try {
@@ -567,6 +590,28 @@ export class MimoClient {
       await this.ensureServerPolicy();
     } finally {
       if (reconnect) void this.startEvents();
+    }
+  }
+
+  private async assertNoUnconfirmedTurns(action: string): Promise<void> {
+    for (const [chatId, turn] of [...this.detachedTurns]) {
+      if (turn.kind === "unknown") throw new Error(UNKNOWN_ADMISSION);
+      let pending: boolean;
+      try {
+        pending = await this.isQueuedTurnPending(turn);
+      } catch (err) {
+        if (!(err instanceof ReceiptNotFoundError)) throw err;
+        throw new Error(
+          `A queued task's receipt is gone but its session still exists. Use /cancel before ${action}.`,
+        );
+      }
+      if (this.detachedTurns.get(chatId) !== turn) continue;
+      if (pending || turn.abortRequest) {
+        throw new Error(
+          `A queued task may still be running. Use /cancel before ${action}.`,
+        );
+      }
+      this.detachedTurns.delete(chatId);
     }
   }
 
@@ -623,11 +668,31 @@ export class MimoClient {
     return this.sessionReservations.has(sessionId);
   }
 
+  /** True while any chat holds work whose outcome is not confirmed. */
+  hasUnconfirmedTurns(): boolean {
+    return this.detachedTurns.size > 0;
+  }
+
+  /**
+   * Refuse to proceed while queued work for a session may still be running.
+   * Confirmed-finished turns are dropped here; anything the server cannot
+   * vouch for is reported instead of silently discarded.
+   */
   async requireConfirmedSession(sessionId: string): Promise<void> {
     for (const [chatId, turn] of this.detachedTurns) {
       if (turn.sessionId !== sessionId) continue;
       if (turn.kind === "unknown") throw new Error(UNKNOWN_ADMISSION);
-      const pending = await this.isQueuedTurnPending(turn);
+      let pending: boolean;
+      try {
+        pending = await this.isQueuedTurnPending(turn);
+      } catch (err) {
+        if (err instanceof ReceiptNotFoundError) {
+          throw new Error(
+            "The queued task's receipt is gone but the session still exists. Use /cancel or check it in MiMo Code first.",
+          );
+        }
+        throw err;
+      }
       if (this.detachedTurns.get(chatId) !== turn) continue;
       if (pending || turn.abortRequest) {
         throw new Error(
@@ -1013,11 +1078,9 @@ export class MimoClient {
       if (opts.agent) body.agent = opts.agent;
       if (opts.variant) body.variant = opts.variant;
       const endpoint = `/session/${encodeURIComponent(sessionId)}`;
-      const response = (await this.request(
-        `${endpoint}/message`,
-        "POST",
-        body,
-        {
+      let response: PromptMessage | undefined;
+      try {
+        response = (await this.request(`${endpoint}/message`, "POST", body, {
           signal,
           target: state.target,
           onStatus(code) {
@@ -1028,8 +1091,21 @@ export class MimoClient {
             if (code === 200) bufferedEvents.forEach(forwardEvent);
             bufferedEvents.length = 0;
           },
-        },
-      )) as PromptMessage | undefined;
+        })) as PromptMessage | undefined;
+      } catch (err) {
+        // An explicit HTTP status means the server decided: 409/404/5xx are
+        // known non-admissions (or known failures). A transport failure or an
+        // abort before any status arrived leaves admission unknown — the
+        // request may already have been accepted, so keep it tracked.
+        const decided =
+          err instanceof ServerResponseError ||
+          err instanceof SessionBusyError ||
+          err instanceof SessionNotFoundError;
+        if (!decided && (status === undefined || status === 202)) {
+          admissionTimedOut = true;
+        }
+        throw err;
+      }
       signal.throwIfAborted();
       if (status === 202) {
         if (
@@ -1040,6 +1116,9 @@ export class MimoClient {
           !response.info.id ||
           response.info.sessionID !== sessionId
         ) {
+          // The 202 proves admission even though the acknowledgement is
+          // unusable: track it as unknown rather than losing the task.
+          admissionTimedOut = true;
           throw new Error("MiMo returned an invalid queue acknowledgement");
         }
         queuedTurn = {
@@ -1098,7 +1177,11 @@ export class MimoClient {
         !state.settled &&
         !(signal.reason instanceof TaskCancelledError)
       ) {
-        this.detachedTurns.set(chatId, { kind: "unknown", sessionId });
+        this.detachedTurns.set(chatId, {
+          kind: "unknown",
+          sessionId,
+          target: state.target,
+        });
       }
       finish();
       signal.throwIfAborted();
@@ -1110,10 +1193,24 @@ export class MimoClient {
     signal: AbortSignal,
   ): Promise<PromptReceipt> {
     const endpoint = `/session/${encodeURIComponent(turn.sessionId)}`;
-    const receipt = (await this.readQueuedResult(
-      `${endpoint}/receipt/${encodeURIComponent(turn.receiptId)}`,
-      { signal, target: turn.target },
-    )) as PromptReceipt | undefined;
+    let receipt: PromptReceipt | undefined;
+    try {
+      receipt = (await this.readQueuedResult(
+        `${endpoint}/receipt/${encodeURIComponent(turn.receiptId)}`,
+        { signal, target: turn.target },
+      )) as PromptReceipt | undefined;
+    } catch (err) {
+      if (!(err instanceof SessionNotFoundError)) throw err;
+      // The receipt route 404s for two different reasons: the session was
+      // deleted, or only the queue entry is gone while the session lives on.
+      // Probe the session so callers never report a live session as deleted.
+      const exists = await this.sessionExists(turn.sessionId, {
+        signal,
+        target: turn.target,
+      });
+      if (exists) throw new ReceiptNotFoundError(turn.receiptId);
+      throw err;
+    }
     if (
       receipt?.id !== turn.receiptId ||
       receipt.inputMessageID !== turn.inputMessageId ||
@@ -1249,8 +1346,44 @@ export class MimoClient {
     if (!state) {
       const detached = this.detachedTurns.get(chatId);
       if (detached) {
-        if (detached.kind === "unknown") throw new Error(UNKNOWN_ADMISSION);
-        if (!(await this.isQueuedTurnPending(detached))) {
+        if (detached.kind === "unknown") {
+          // Admission could not be confirmed, so there is no receipt to
+          // cancel. Aborting the session is the only way to make the outcome
+          // certain — and /cancel is the user's only way out of this state.
+          if (this.detachedTurns.get(chatId) !== detached) return false;
+          detached.abortRequest ??= this.abortSession(
+            detached.sessionId,
+            detached.target,
+            AbortSignal.timeout(10_000),
+          );
+          try {
+            await detached.abortRequest;
+          } catch (err) {
+            detached.abortRequest = undefined;
+            throw err;
+          }
+          this.detachedTurns.delete(chatId);
+          this.forgetPendingAsks(detached.sessionId);
+          return true;
+        }
+        let pending: boolean;
+        try {
+          pending = await this.isQueuedTurnPending(detached);
+        } catch (err) {
+          if (err instanceof SessionNotFoundError) {
+            // The session itself is gone, so nothing is left running.
+            if (!detached.abortRequest) this.detachedTurns.delete(chatId);
+            return false;
+          }
+          if (!(err instanceof ReceiptNotFoundError)) throw err;
+          // The queue entry vanished but the session lives on, so nothing
+          // proves the task stopped. /cancel is the user's explicit request
+          // to stop whatever is running: aborting the session is the only
+          // way to make the outcome certain, and dropping the tracking
+          // without it would report a cancellation that never happened.
+          pending = true;
+        }
+        if (!pending) {
           if (!detached.abortRequest) this.detachedTurns.delete(chatId);
           return false;
         }

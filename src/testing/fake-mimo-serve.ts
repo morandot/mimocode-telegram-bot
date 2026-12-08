@@ -46,6 +46,8 @@ export class FakeMimoServe {
     | "204"
     | "model-error"
     | "stale-200"
+    | "202-then-drop"
+    | "drop"
     | "whitespace-only" = "resolve";
   queueAcknowledgementDelayMs = 0;
   promptResponseDelayMs = 10;
@@ -324,6 +326,22 @@ export class FakeMimoServe {
             receiptId: "receipt-fixture",
           }),
         );
+        return;
+      }
+      if (this.messageBehavior === "202-then-drop") {
+        // Admitted, then the connection dies before the acknowledgement is
+        // readable. The client must keep the task tracked.
+        res.writeHead(202, { "Content-Type": "application/json" });
+        res.write('{"receiptId":');
+        await sleep(20);
+        req.socket.destroy();
+        return;
+      }
+      if (this.messageBehavior === "drop") {
+        // The connection dies after the request was accepted but before any
+        // status was sent, so admission is unknown to the client.
+        await sleep(20);
+        req.socket.destroy();
         return;
       }
       if (this.messageBehavior === "404") {
