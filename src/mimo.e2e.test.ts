@@ -384,7 +384,44 @@ describe("durable queued prompts", () => {
     ).rejects.toThrow("Timed out waiting for queued task");
     expect(queued).toBe(true);
     expect(fake.aborted).toEqual([]);
+    expect(await timeoutClient.abort("queued-chat")).toBe(true);
+    expect(fake.aborted).toEqual(["ses_queued"]);
     expect(await timeoutClient.abort("queued-chat")).toBe(false);
+  });
+
+  it("does not abort other work once a timed-out receipt has settled", async () => {
+    const timeoutClient = new MimoClient(
+      { ...config, runTimeoutMs: 150 },
+      server,
+    );
+    timeoutClient.setSession("queued-chat", "ses_queued");
+    await expect(
+      timeoutClient.sendMessage("queued-chat", "input"),
+    ).rejects.toThrow("Timed out");
+    fake.queuedReceipt = { state: "settled", outcome: "success" };
+    expect(await timeoutClient.abort("queued-chat")).toBe(false);
+    expect(fake.aborted).toEqual([]);
+  });
+
+  it("keeps waiting for admission when cancellation cannot yet be confirmed", async () => {
+    fake.queueAcknowledgementDelayMs = 400;
+    let queued = false;
+    const result = client
+      .sendMessage("queued-chat", "input", {
+        onQueued: () => {
+          queued = true;
+        },
+      })
+      .catch((err) => err);
+    await waitFor(() => fake.promptBodies.length === 1);
+    await expect(client.abort("queued-chat")).rejects.toThrow(
+      "has not acknowledged",
+    );
+    expect(fake.aborted).toEqual([]);
+    await waitFor(() => queued);
+    expect(await client.abort("queued-chat")).toBe(true);
+    expect(await result).toBeInstanceOf(TaskCancelledError);
+    expect(fake.aborted).toEqual(["ses_queued"]);
   });
 
   it("leaves a shared session running when the 202 only arrives after the timeout", async () => {

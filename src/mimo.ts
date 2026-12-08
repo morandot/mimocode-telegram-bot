@@ -445,9 +445,18 @@ type RunState = {
   target: RequestTarget;
   stop: (reason: Error) => void;
   abortRequest?: Promise<void>;
+  status?: number;
+  settled?: boolean;
 };
 
 type RequestTarget = { url: string; workdir: string };
+type QueuedTurn = {
+  sessionId: string;
+  receiptId: string;
+  inputMessageId: string;
+  target: RequestTarget;
+  abortRequest?: Promise<void>;
+};
 
 type PromptMessage = {
   info?: {
@@ -498,6 +507,7 @@ export class MimoClient {
   private runs = new Map<string, RunState>();
   private sessionReservations = new Map<string, string>();
   private chatRuns = new Map<string, RunState>();
+  private detachedTurns = new Map<string, QueuedTurn>();
   /** Chats currently inside sendMessage (including session creation). */
   private runningChats = new Set<string>();
   /** Chats whose /cancel landed before their run was registered. */
@@ -566,6 +576,7 @@ export class MimoClient {
     this.chatAgents.delete(chatId);
     this.chatRuns.get(chatId)?.stop(new TaskCancelledError());
     this.chatRuns.delete(chatId);
+    this.detachedTurns.delete(chatId);
     this.pendingCancels.delete(chatId);
   }
 
@@ -807,6 +818,13 @@ export class MimoClient {
         throw new TaskCancelledError();
       }
       const sid = target ?? (await this.createSession(text.slice(0, 50)));
+      if (
+        [...this.detachedTurns.values()].some((turn) => turn.sessionId === sid)
+      ) {
+        throw new Error(
+          "This session has an unconfirmed queued task. Check it in MiMo Code or use /cancel from the original chat.",
+        );
+      }
       if (reservedSession !== sid && this.isSessionRunning(sid)) {
         throw new Error(
           "That session is already running a task from Telegram.",
@@ -834,6 +852,13 @@ export class MimoClient {
     let busyRetried = false;
     this.runningChats.add(chatId);
     try {
+      const detached = this.detachedTurns.get(chatId);
+      if (detached && (await this.isQueuedTurnPending(detached))) {
+        throw new Error(
+          "A queued task may still be running. Use /cancel before sending a new message.",
+        );
+      }
+      if (detached && !detached.abortRequest) this.detachedTurns.delete(chatId);
       try {
         return await run(sessionId);
       } catch (err) {
@@ -884,6 +909,7 @@ export class MimoClient {
     let runError = "";
     const bufferedEvents: RunEvent[] = [];
     let status: number | undefined;
+    let queuedTurn: QueuedTurn | undefined;
     const forwardEvent = (event: RunEvent) => {
       // SSE text events feed real-time rendering; the authoritative
       // content comes from the prompt response parts (they are identical,
@@ -931,7 +957,17 @@ export class MimoClient {
     };
 
     if (this.runTimeoutMs > 0) {
-      timer = setTimeout(() => {
+      timer = setTimeout(async () => {
+        if (state.abortRequest) await state.abortRequest.catch(() => {});
+        if (signal.aborted || this.chatRuns.get(chatId) !== state) return;
+        if (state.settled) {
+          controller.abort(
+            new Error(
+              `Timed out reading the reply after ${this.runTimeoutMs}ms`,
+            ),
+          );
+          return;
+        }
         if (status !== 200) {
           controller.abort(
             new Error(
@@ -973,6 +1009,7 @@ export class MimoClient {
           target: state.target,
           onStatus(code) {
             status = code;
+            state.status = code;
             // Session-wide events from a previous turn can arrive before the
             // 202 acknowledgement. Only admit events for a synchronous run.
             if (code === 200) bufferedEvents.forEach(forwardEvent);
@@ -992,19 +1029,23 @@ export class MimoClient {
         ) {
           throw new Error("MiMo returned an invalid queue acknowledgement");
         }
-        opts.onQueued?.();
-        const content = await this.waitForReceipt({
+        queuedTurn = {
           sessionId,
           receiptId: response.receiptId,
           inputMessageId: response.info.id,
-          signal,
           target: state.target,
+        };
+        opts.onQueued?.();
+        const content = await this.waitForReceipt(queuedTurn, signal, () => {
+          state.settled = true;
+          queuedTurn = undefined;
         });
         return { content, sessionId, queued: true };
       }
       if (status === 204 || response?.info?.role === "user") {
         throw new Error("MiMo did not produce a reply for this turn");
       }
+      state.settled = true;
       // The server reports model/provider failures inside the response
       // message's info.error (HTTP 200) — surface them when there is no
       // content to show.
@@ -1036,43 +1077,68 @@ export class MimoClient {
       // Keep the session occupied until an in-flight abort finishes. A
       // newer prompt could otherwise be stopped by the previous run's abort.
       await state.abortRequest?.catch(() => {});
+      if (queuedTurn && !(signal.reason instanceof TaskCancelledError)) {
+        this.detachedTurns.set(chatId, queuedTurn);
+      }
       finish();
       signal.throwIfAborted();
     }
   }
 
-  private async waitForReceipt({
-    sessionId,
-    receiptId,
-    inputMessageId,
-    signal,
-    target,
-  }: {
-    sessionId: string;
-    receiptId: string;
-    inputMessageId: string;
-    signal: AbortSignal;
-    target: RequestTarget;
-  }): Promise<string> {
+  private async readReceipt(
+    turn: QueuedTurn,
+    signal: AbortSignal,
+  ): Promise<PromptReceipt> {
+    const endpoint = `/session/${encodeURIComponent(turn.sessionId)}`;
+    const receipt = (await this.readQueuedResult(
+      `${endpoint}/receipt/${encodeURIComponent(turn.receiptId)}`,
+      { signal, target: turn.target },
+    )) as PromptReceipt | undefined;
+    if (
+      receipt?.id !== turn.receiptId ||
+      receipt.inputMessageID !== turn.inputMessageId ||
+      receipt.lane?.sessionID !== turn.sessionId ||
+      receipt.lane.agentID !== "main"
+    ) {
+      throw new Error("Invalid queue receipt");
+    }
+    return receipt;
+  }
+
+  private async isQueuedTurnPending(turn: QueuedTurn): Promise<boolean> {
+    const receipt = await this.readReceipt(turn, AbortSignal.timeout(5000));
+    if (receipt.state === "accepted" || receipt.state === "claimed")
+      return true;
+    if (
+      receipt.state === "settled" ||
+      receipt.state === "cancelled" ||
+      receipt.state === "rejected"
+    )
+      return false;
+    throw new Error("Unknown queue receipt state");
+  }
+
+  private async waitForReceipt(
+    turn: QueuedTurn,
+    signal: AbortSignal,
+    onSettled: () => void,
+  ): Promise<string> {
+    const { sessionId, inputMessageId, target } = turn;
     const endpoint = `/session/${encodeURIComponent(sessionId)}`;
-    const path = `${endpoint}/receipt/${encodeURIComponent(receiptId)}`;
     const init = { signal, target };
     try {
       for (;;) {
-        const receipt = (await this.readQueuedResult(path, init)) as
-          | PromptReceipt
-          | undefined;
-        if (
-          receipt?.id !== receiptId ||
-          receipt.inputMessageID !== inputMessageId ||
-          receipt.lane?.sessionID !== sessionId ||
-          receipt.lane.agentID !== "main"
-        ) {
-          throw new Error("Invalid queue receipt");
-        }
+        const receipt = await this.readReceipt(turn, signal);
         if (receipt.state === "accepted" || receipt.state === "claimed") {
           await delay(500, undefined, { signal });
           continue;
+        }
+        if (
+          receipt.state === "settled" ||
+          receipt.state === "cancelled" ||
+          receipt.state === "rejected"
+        ) {
+          onSettled();
         }
         if (receipt.state !== "settled" || receipt.outcome !== "success") {
           const detail =
@@ -1161,6 +1227,28 @@ export class MimoClient {
   async abort(chatId: string): Promise<boolean> {
     const state = this.chatRuns.get(chatId);
     if (!state) {
+      const detached = this.detachedTurns.get(chatId);
+      if (detached) {
+        if (!(await this.isQueuedTurnPending(detached))) {
+          if (!detached.abortRequest) this.detachedTurns.delete(chatId);
+          return false;
+        }
+        if (this.detachedTurns.get(chatId) !== detached) return false;
+        detached.abortRequest ??= this.abortSession(
+          detached.sessionId,
+          detached.target,
+          AbortSignal.timeout(10_000),
+        );
+        try {
+          await detached.abortRequest;
+        } catch (err) {
+          detached.abortRequest = undefined;
+          throw err;
+        }
+        this.detachedTurns.delete(chatId);
+        this.forgetPendingAsks(detached.sessionId);
+        return true;
+      }
       // The run may not be registered yet (session creation in flight); mark
       // the chat so sendMessage aborts before prompting instead of letting
       // the task start.
@@ -1169,6 +1257,12 @@ export class MimoClient {
         return true;
       }
       return false;
+    }
+    if (state.settled) return false;
+    if (state.status !== 200 && state.status !== 202) {
+      throw new Error(
+        "MiMo has not acknowledged this task yet. Try cancelling again once it responds.",
+      );
     }
     const { sessionId } = state;
     state.abortRequest ??= this.abortSession(

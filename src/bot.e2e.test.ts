@@ -230,7 +230,6 @@ describe("chat flow", () => {
     await waitFor(() => fake.promptBodies.length > 0);
     await handleText("me too");
     expect(sentTexts()).toContain("Task running. Wait or /cancel.");
-    await client.abort("555");
     await first;
   });
 
@@ -981,12 +980,29 @@ describe("cancel semantics", () => {
   });
 
   it("/cancel aborts the running task", async () => {
+    fake.promptResponseDelayMs = 600;
     const first = handleText("long task");
     await waitFor(() => fake.promptBodies.length > 0);
     await bot.handleUpdate(textUpdate("/cancel") as never);
     expect(sentTexts()).toContain("Task cancelled.");
     expect(fake.aborted).toHaveLength(1);
     await first;
+  });
+
+  it("reports uncertainty before admission and confirms only after retrying cancellation", async () => {
+    fake.messageBehavior = "queued";
+    fake.queueAcknowledgementDelayMs = 400;
+    const task = handleText("wait for admission");
+    await waitFor(() => fake.promptBodies.length === 1);
+    await handleText("/cancel");
+    expect(sentTexts()).toEqual([
+      "Could not cancel the task: MiMo has not acknowledged this task yet. Try cancelling again once it responds.",
+    ]);
+    expect(fake.aborted).toEqual([]);
+    await task;
+    await handleText("/cancel");
+    expect(sentTexts().at(-1)).toBe("Task cancelled.");
+    expect(fake.aborted).toHaveLength(1);
   });
 
   it("/cancel with nothing running says so", async () => {
