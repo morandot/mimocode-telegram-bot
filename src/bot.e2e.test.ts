@@ -291,6 +291,66 @@ describe("chat flow", () => {
     ).toHaveLength(1);
   });
 
+  for (const acknowledgementDelay of [0, 400]) {
+    it(`protects a timed-out session with an acknowledgement delay of ${acknowledgementDelay}ms`, async () => {
+      const timeoutConfig = { ...config, runTimeoutMs: 150 };
+      const timeoutClient = new MimoClient(timeoutConfig, server);
+      const created = createBot(timeoutConfig, {
+        server,
+        client: timeoutClient,
+      });
+      const calls = interceptTelegramApi(created.bot);
+      const update = (text: string) =>
+        created.bot.handleUpdate(textUpdate(text) as never);
+      const replies = () =>
+        calls.filter((call) => call.method === "sendMessage");
+      await created.bot.init();
+      fake.sessions.set("sess-original", { title: "Original" });
+      fake.sessions.set("sess-other", { title: "Other" });
+      timeoutClient.setSession("555", "sess-original");
+      fake.messageBehavior = "queued";
+      fake.queueAcknowledgementDelayMs = acknowledgementDelay;
+
+      await update("queued work");
+      await waitFor(() =>
+        replies().some((call) =>
+          String(call.payload.text).startsWith("Error:"),
+        ),
+      );
+      const protection = acknowledgementDelay
+        ? "MiMo may still run it"
+        : "A queued task may still be running";
+      await update("/sessions");
+      for (const command of [
+        "2",
+        "/new",
+        "/delete sess-original",
+        "another task",
+      ]) {
+        const before = replies().length;
+        await update(command);
+        await waitFor(() => replies().length > before);
+        expect(String(replies().at(-1)?.payload.text)).toContain(protection);
+      }
+      expect(timeoutClient.getSessionId("555")).toBe("sess-original");
+      expect(fake.promptBodies).toHaveLength(1);
+      expect(
+        fake.requestLog.some((request) => request.method === "DELETE"),
+      ).toBe(false);
+
+      await update("/cancel");
+      if (acknowledgementDelay) {
+        expect(String(replies().at(-1)?.payload.text)).toContain(protection);
+        expect(fake.aborted).toEqual([]);
+      } else {
+        expect(String(replies().at(-1)?.payload.text)).toBe("Task cancelled.");
+        expect(fake.aborted).toEqual(["sess-original"]);
+        await update("/new");
+        expect(fake.sessions.has("sess-original")).toBe(false);
+      }
+    });
+  }
+
   it("surfaces a mimo failure as a sanitized Error reply", async () => {
     fake.messageBehavior = "model-error";
     await handleText("hello");

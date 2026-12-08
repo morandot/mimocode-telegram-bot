@@ -1179,6 +1179,18 @@ export function createBot(
           return;
         }
         const target = entry.sessions[num - 1];
+        const current = mimo.getSessionId(chatId);
+        try {
+          if (current && current !== target.id) {
+            await mimo.requireConfirmedSession(current);
+          }
+          await mimo.requireConfirmedSession(target.id);
+        } catch (err) {
+          await ctx.reply(
+            sanitizeError(err instanceof Error ? err.message : String(err)),
+          );
+          return;
+        }
         mimo.setSession(chatId, target.id);
         await ctx.reply(
           `Switched to session:\n<code>${target.id}</code>\n${target.title}`,

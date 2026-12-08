@@ -451,12 +451,17 @@ type RunState = {
 
 type RequestTarget = { url: string; workdir: string };
 type QueuedTurn = {
+  kind: "queued";
   sessionId: string;
   receiptId: string;
   inputMessageId: string;
   target: RequestTarget;
   abortRequest?: Promise<void>;
 };
+type UnconfirmedTurn = QueuedTurn | { kind: "unknown"; sessionId: string };
+
+const UNKNOWN_ADMISSION =
+  "MiMo may still run it. Check the session in MiMo Code before restarting the bot.";
 
 type PromptMessage = {
   info?: {
@@ -507,7 +512,7 @@ export class MimoClient {
   private runs = new Map<string, RunState>();
   private sessionReservations = new Map<string, string>();
   private chatRuns = new Map<string, RunState>();
-  private detachedTurns = new Map<string, QueuedTurn>();
+  private detachedTurns = new Map<string, UnconfirmedTurn>();
   /** Chats currently inside sendMessage (including session creation). */
   private runningChats = new Set<string>();
   /** Chats whose /cancel landed before their run was registered. */
@@ -576,7 +581,6 @@ export class MimoClient {
     this.chatAgents.delete(chatId);
     this.chatRuns.get(chatId)?.stop(new TaskCancelledError());
     this.chatRuns.delete(chatId);
-    this.detachedTurns.delete(chatId);
     this.pendingCancels.delete(chatId);
   }
 
@@ -617,6 +621,21 @@ export class MimoClient {
 
   isSessionRunning(sessionId: string): boolean {
     return this.sessionReservations.has(sessionId);
+  }
+
+  async requireConfirmedSession(sessionId: string): Promise<void> {
+    for (const [chatId, turn] of this.detachedTurns) {
+      if (turn.sessionId !== sessionId) continue;
+      if (turn.kind === "unknown") throw new Error(UNKNOWN_ADMISSION);
+      const pending = await this.isQueuedTurnPending(turn);
+      if (this.detachedTurns.get(chatId) !== turn) continue;
+      if (pending || turn.abortRequest) {
+        throw new Error(
+          "A queued task may still be running. Cancel it from the original chat.",
+        );
+      }
+      this.detachedTurns.delete(chatId);
+    }
   }
 
   getModel(chatId: string): string | undefined {
@@ -738,6 +757,7 @@ export class MimoClient {
   }
 
   async deleteSession(sessionId: string): Promise<void> {
+    await this.requireConfirmedSession(sessionId);
     this.forgetPendingAsks(sessionId);
     await this.request(`/session/${encodeURIComponent(sessionId)}`, "DELETE");
   }
@@ -818,13 +838,6 @@ export class MimoClient {
         throw new TaskCancelledError();
       }
       const sid = target ?? (await this.createSession(text.slice(0, 50)));
-      if (
-        [...this.detachedTurns.values()].some((turn) => turn.sessionId === sid)
-      ) {
-        throw new Error(
-          "This session has an unconfirmed queued task. Check it in MiMo Code or use /cancel from the original chat.",
-        );
-      }
       if (reservedSession !== sid && this.isSessionRunning(sid)) {
         throw new Error(
           "That session is already running a task from Telegram.",
@@ -852,13 +865,11 @@ export class MimoClient {
     let busyRetried = false;
     this.runningChats.add(chatId);
     try {
-      const detached = this.detachedTurns.get(chatId);
-      if (detached && (await this.isQueuedTurnPending(detached))) {
-        throw new Error(
-          "A queued task may still be running. Use /cancel before sending a new message.",
-        );
+      const unresolved = this.detachedTurns.get(chatId);
+      if (unresolved && unresolved.sessionId !== sessionId) {
+        await this.requireConfirmedSession(unresolved.sessionId);
       }
-      if (detached && !detached.abortRequest) this.detachedTurns.delete(chatId);
+      if (sessionId) await this.requireConfirmedSession(sessionId);
       try {
         return await run(sessionId);
       } catch (err) {
@@ -910,6 +921,7 @@ export class MimoClient {
     const bufferedEvents: RunEvent[] = [];
     let status: number | undefined;
     let queuedTurn: QueuedTurn | undefined;
+    let admissionTimedOut = false;
     const forwardEvent = (event: RunEvent) => {
       // SSE text events feed real-time rendering; the authoritative
       // content comes from the prompt response parts (they are identical,
@@ -969,11 +981,12 @@ export class MimoClient {
           return;
         }
         if (status !== 200) {
+          admissionTimedOut = status === undefined || status === 202;
           controller.abort(
             new Error(
               status === 202
                 ? `Timed out waiting for queued task after ${this.runTimeoutMs}ms. MiMo may still run it.`
-                : `mimo run timed out after ${this.runTimeoutMs}ms. MiMo may still run it.`,
+                : `mimo run timed out after ${this.runTimeoutMs}ms. ${UNKNOWN_ADMISSION}`,
             ),
           );
           return;
@@ -1030,6 +1043,7 @@ export class MimoClient {
           throw new Error("MiMo returned an invalid queue acknowledgement");
         }
         queuedTurn = {
+          kind: "queued",
           sessionId,
           receiptId: response.receiptId,
           inputMessageId: response.info.id,
@@ -1079,6 +1093,12 @@ export class MimoClient {
       await state.abortRequest?.catch(() => {});
       if (queuedTurn && !(signal.reason instanceof TaskCancelledError)) {
         this.detachedTurns.set(chatId, queuedTurn);
+      } else if (
+        admissionTimedOut &&
+        !state.settled &&
+        !(signal.reason instanceof TaskCancelledError)
+      ) {
+        this.detachedTurns.set(chatId, { kind: "unknown", sessionId });
       }
       finish();
       signal.throwIfAborted();
@@ -1229,6 +1249,7 @@ export class MimoClient {
     if (!state) {
       const detached = this.detachedTurns.get(chatId);
       if (detached) {
+        if (detached.kind === "unknown") throw new Error(UNKNOWN_ADMISSION);
         if (!(await this.isQueuedTurnPending(detached))) {
           if (!detached.abortRequest) this.detachedTurns.delete(chatId);
           return false;
