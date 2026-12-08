@@ -1,10 +1,13 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { realpathSync } from "node:fs";
+import { createInterface } from "node:readline";
+import { setTimeout as delay } from "node:timers/promises";
 import type { Config } from "./config.js";
 
 export type MimoResponse = {
   readonly content: string;
   readonly sessionId?: string;
+  readonly queued?: true;
 };
 
 export type SendMessageOpts = {
@@ -14,6 +17,7 @@ export type SendMessageOpts = {
   thinking?: boolean;
   variant?: string;
   onEvent?: (event: Record<string, unknown>) => void;
+  onQueued?: () => void;
 };
 
 /** A permission request that needs an interactive decision from the user. */
@@ -60,7 +64,7 @@ export class SessionNotFoundError extends Error {
 }
 
 /**
- * Thrown when the server answers 409 for a prompt. serve >= 0.1.15 returns
+ * Thrown when the server answers 409 for a prompt. Serve 0.1.15 returns
  * 409 BusyError instead of queueing when the session's runner is still busy
  * with a previous (e.g. aborted-but-not-yet-idle) prompt.
  */
@@ -68,6 +72,22 @@ export class SessionBusyError extends Error {
   constructor(path: string) {
     super(`Session busy: ${path}`);
     this.name = "SessionBusyError";
+  }
+}
+
+export class TaskCancelledError extends Error {
+  constructor() {
+    super("Task cancelled");
+    this.name = "TaskCancelledError";
+  }
+}
+
+class ServerResponseError extends Error {
+  constructor(
+    readonly status: number,
+    detail: string,
+  ) {
+    super(`mimo server error ${status}: ${detail}`);
   }
 }
 
@@ -81,6 +101,7 @@ function sleep(ms: number): Promise<void> {
  * hang the event stream or a command handler.
  */
 const POLICY_REQUEST_TIMEOUT_MS = 10_000;
+const PRE_RESPONSE_EVENT_LIMIT = 256;
 
 /** "provider/model" → { providerID, modelID } for the session message API. */
 export function parseModel(ref: string): {
@@ -219,7 +240,9 @@ export function resolveRealPath(dir: string): string {
  */
 export class MimoServer {
   private proc: ChildProcess | null = null;
+  private stoppingProcess?: Promise<void>;
   private stopping = false;
+  private stopGeneration = 0;
   private restartTimer: ReturnType<typeof setTimeout> | null = null;
   private lastStderr = "";
   private readonly port: number;
@@ -276,6 +299,7 @@ export class MimoServer {
 
   /** Stop the managed server (no-op for external servers). */
   async stop(): Promise<void> {
+    this.stopGeneration++;
     this.stopping = true;
     if (this.restartTimer) {
       clearTimeout(this.restartTimer);
@@ -283,18 +307,28 @@ export class MimoServer {
     }
     const proc = this.proc;
     this.proc = null;
-    if (!proc) return;
-    proc.kill("SIGTERM");
-    await sleep(1000);
-    if (proc.exitCode === null && proc.signalCode === null) {
-      proc.kill("SIGKILL");
+    if (proc) {
+      this.stoppingProcess = (async () => {
+        proc.kill("SIGTERM");
+        await sleep(1000);
+        if (proc.exitCode === null && proc.signalCode === null) {
+          proc.kill("SIGKILL");
+        }
+      })().finally(() => {
+        this.stoppingProcess = undefined;
+      });
     }
+    await this.stoppingProcess;
   }
 
   /** Stop and start again, picking up a new work directory. */
   async restart(): Promise<void> {
     if (!this.isManaged) return;
-    await this.stop();
+    const stopped = this.stop();
+    const generation = this.stopGeneration;
+    await stopped;
+    if (generation !== this.stopGeneration)
+      throw new Error("MiMo server stopped");
     this.stopping = false;
     await this.spawnAndWait();
   }
@@ -302,7 +336,9 @@ export class MimoServer {
   /** Live health probe; resolves {ok, version}. */
   async health(): Promise<{ ok: boolean; version?: string }> {
     try {
-      const res = await fetch(`${this.url}/global/health`);
+      const res = await fetch(`${this.url}/global/health`, {
+        signal: AbortSignal.timeout(1000),
+      });
       if (!res.ok) return { ok: false };
       const data = (await res.json()) as { version?: string };
       return { ok: true, version: data.version };
@@ -312,6 +348,13 @@ export class MimoServer {
   }
 
   private async spawnAndWait(): Promise<void> {
+    if ((await this.health()).ok) {
+      throw new Error(
+        `A server is already running at ${this.url}. Use MIMO_API_URL to connect to it or choose another MIMO_SERVE_PORT.`,
+      );
+    }
+    if (this.stopping) throw new Error("MiMo server stopped");
+    this.lastStderr = "";
     const proc = spawn(this.cliPath, ["serve", "--port", String(this.port)], {
       cwd: this.workDir,
       stdio: ["ignore", "pipe", "pipe"],
@@ -320,10 +363,17 @@ export class MimoServer {
     this.proc = proc;
     this.generation++;
 
-    proc.stdout?.on("data", (c: Buffer) => {
-      const line = c.toString().trim();
-      if (line) console.log(`[mimo serve] ${line}`);
-    });
+    let listening = false;
+    let ready = false;
+    let startupError: Error | undefined;
+    if (proc.stdout) {
+      createInterface({ input: proc.stdout }).on("line", (line) => {
+        if (line.trim()) console.log(`[mimo serve] ${line}`);
+        if (line.trim() === `mimocode server listening on ${this.url}`) {
+          listening = true;
+        }
+      });
+    }
     proc.stderr?.on("data", (c: Buffer) => {
       this.lastStderr += c.toString();
       const lines = this.lastStderr.split("\n");
@@ -333,11 +383,11 @@ export class MimoServer {
       }
     });
     proc.on("error", (err) => {
-      console.error(`[mimo serve] spawn error: ${err.message}`);
+      startupError = err;
     });
     proc.on("exit", (code) => {
       if (this.proc === proc) this.proc = null;
-      if (this.stopping) return;
+      if (this.stopping || !ready) return;
       console.error(`[mimo serve] exited (code ${code}); restarting in 2s`);
       this.restartTimer = setTimeout(() => {
         this.restartTimer = null;
@@ -348,16 +398,38 @@ export class MimoServer {
       }, 2000);
     });
 
-    await this.waitForHealth(60, 500);
+    try {
+      await this.waitForHealth(60, 500, () => {
+        if (startupError) throw startupError;
+        if (this.stopping) throw new Error("MiMo server stopped");
+        if (
+          this.proc !== proc ||
+          proc.exitCode !== null ||
+          proc.signalCode !== null
+        ) {
+          throw new Error(
+            `MiMo server exited before becoming ready${this.lastStderr.trim() ? `: ${this.lastStderr.trim().slice(0, 300)}` : ""}`,
+          );
+        }
+        return listening;
+      });
+      ready = true;
+    } catch (err) {
+      if (this.proc === proc) await this.stop();
+      throw err;
+    }
   }
 
   private async waitForHealth(
     attempts: number,
     intervalMs: number,
+    isListening = () => {
+      if (this.stopping) throw new Error("MiMo server stopped");
+      return true;
+    },
   ): Promise<void> {
     for (let i = 0; i < attempts; i++) {
-      const health = await this.health();
-      if (health.ok) return;
+      if (isListening() && (await this.health()).ok && isListening()) return;
       await sleep(intervalMs);
     }
     const detail = this.lastStderr.trim()
@@ -368,10 +440,45 @@ export class MimoServer {
 }
 
 type RunState = {
-  chatId: string;
   sessionId: string;
   onEvent: (event: RunEvent) => void;
+  target: RequestTarget;
+  stop: (reason: Error) => void;
+  abortRequest?: Promise<void>;
 };
+
+type RequestTarget = { url: string; workdir: string };
+
+type PromptMessage = {
+  info?: {
+    id?: string;
+    sessionID?: string;
+    parentID?: string;
+    role?: string;
+    finish?: string;
+    error?: { name?: string; message?: string; data?: { message?: string } };
+  };
+  parts?: Array<{ type?: string; text?: string }>;
+  receiptId?: string;
+};
+
+type PromptReceipt = {
+  id?: string;
+  lane?: { sessionID?: string; agentID?: string };
+  inputMessageID?: string;
+  state?: string;
+  outcome?: string;
+  deliveryMessageID?: string;
+  error?: string;
+};
+
+function messageText(message: PromptMessage | undefined): string | undefined {
+  if (!Array.isArray(message?.parts)) return undefined;
+  const parts = message.parts.filter(
+    (part) => part?.type === "text" && typeof part.text === "string",
+  );
+  return parts.length ? parts.map((part) => part.text).join("") : undefined;
+}
 
 /**
  * HTTP client for a running `mimo serve` (or external MIMO_API_URL server).
@@ -389,13 +496,13 @@ export class MimoClient {
   private chatModels = new Map<string, string>();
   private chatAgents = new Map<string, string>();
   private runs = new Map<string, RunState>();
-  private chatRuns = new Map<string, string>();
+  private sessionReservations = new Map<string, string>();
+  private chatRuns = new Map<string, RunState>();
   /** Chats currently inside sendMessage (including session creation). */
   private runningChats = new Set<string>();
   /** Chats whose /cancel landed before their run was registered. */
   private pendingCancels = new Set<string>();
   private eventController: AbortController | null = null;
-  private eventsRunning = false;
   private cachedVersion: string | undefined;
   /** Identity of the server instance (url+workdir+generation) whose runtime
    *  policy state is known to match ours; see ensureServerPolicy(). */
@@ -437,11 +544,15 @@ export class MimoClient {
    * directory takes effect; the event stream reconnects automatically.
    */
   async setWorkDir(workDir: string): Promise<void> {
-    this.server.workdir = workDir;
-    await this.server.restart();
-    // The restarted server (or the external instance for a new directory)
-    // holds fresh runtime policy state; re-assert ours for it.
-    await this.ensureServerPolicy();
+    const reconnect = this.eventController !== null;
+    await this.stopEvents();
+    try {
+      this.server.workdir = workDir;
+      await this.server.restart();
+      await this.ensureServerPolicy();
+    } finally {
+      if (reconnect) void this.startEvents();
+    }
   }
 
   clearSession(chatId: string): void {
@@ -453,6 +564,7 @@ export class MimoClient {
     this.sessions.delete(chatId);
     this.chatModels.delete(chatId);
     this.chatAgents.delete(chatId);
+    this.chatRuns.get(chatId)?.stop(new TaskCancelledError());
     this.chatRuns.delete(chatId);
     this.pendingCancels.delete(chatId);
   }
@@ -486,7 +598,14 @@ export class MimoClient {
 
   /** Chat that owns the given session, if any. */
   getChatIdForSession(sessionId: string): string | undefined {
-    return this.sessionChats.get(sessionId);
+    return (
+      this.sessionReservations.get(sessionId) ??
+      this.sessionChats.get(sessionId)
+    );
+  }
+
+  isSessionRunning(sessionId: string): boolean {
+    return this.sessionReservations.has(sessionId);
   }
 
   getModel(chatId: string): string | undefined {
@@ -630,7 +749,9 @@ export class MimoClient {
   }
 
   async listAgents(): Promise<string[]> {
-    const data = await this.request("/agent", "GET");
+    const data = await this.request("/agent", "GET", undefined, {
+      signal: AbortSignal.timeout(3000),
+    });
     if (!Array.isArray(data)) return [];
     return data
       .filter((entry) => (entry as Record<string, unknown>).mode !== "subagent")
@@ -676,27 +797,38 @@ export class MimoClient {
     const sessionId = this.sessions.get(chatId);
     const model = opts?.model ?? this.chatModels.get(chatId);
     const agent = opts?.agent ?? this.chatAgents.get(chatId);
+    let reservedSession: string | undefined;
 
     const run = async (target: string | undefined): Promise<MimoResponse> => {
       // A /cancel may have landed while the session was being created and
       // before the run was registered; honour it instead of starting.
       if (this.pendingCancels.has(chatId)) {
         this.pendingCancels.delete(chatId);
-        throw new Error("Task cancelled");
+        throw new TaskCancelledError();
       }
       const sid = target ?? (await this.createSession(text.slice(0, 50)));
+      if (reservedSession !== sid && this.isSessionRunning(sid)) {
+        throw new Error(
+          "That session is already running a task from Telegram.",
+        );
+      }
+      if (reservedSession !== sid) {
+        if (reservedSession) this.sessionReservations.delete(reservedSession);
+        this.sessionReservations.set(sid, chatId);
+        reservedSession = sid;
+      }
       this.setSession(chatId, sid);
       return this.promptRun(chatId, sid, text, {
         model,
         agent,
         variant: opts?.variant,
         onEvent: opts?.onEvent,
+        onQueued: opts?.onQueued,
       });
     };
 
     // A stale bound session retries exactly once with a fresh session; a
-    // second failure propagates to the caller. A 409 BusyError (serve >=
-    // 0.1.15 no longer queues prompts on a busy session runner) is recovered
+    // second failure propagates to the caller. A legacy 409 BusyError is recovered
     // by aborting the stuck runner first, then retrying the same session.
     let retried = false;
     let busyRetried = false;
@@ -710,7 +842,11 @@ export class MimoClient {
           console.warn(
             `[mimo] session ${sessionId} busy; aborting the stuck runner and retrying`,
           );
-          await this.abortSession(sessionId).catch(() => {});
+          await this.abortSession(
+            sessionId,
+            undefined,
+            AbortSignal.timeout(10_000),
+          );
           await sleep(500);
           return run(sessionId);
         }
@@ -726,7 +862,9 @@ export class MimoClient {
         throw err;
       }
     } finally {
+      if (reservedSession) this.sessionReservations.delete(reservedSession);
       this.runningChats.delete(chatId);
+      this.pendingCancels.delete(chatId);
     }
   }
 
@@ -734,70 +872,89 @@ export class MimoClient {
     chatId: string,
     sessionId: string,
     text: string,
-    opts: {
-      model?: string;
-      agent?: string;
-      variant?: string;
-      onEvent?: (event: Record<string, unknown>) => void;
-    },
+    opts: SendMessageOpts,
   ): Promise<MimoResponse> {
     // A /cancel may have landed between session creation and run
     // registration; honour it instead of starting.
     if (this.pendingCancels.has(chatId)) {
       this.pendingCancels.delete(chatId);
-      throw new Error("Task cancelled");
+      throw new TaskCancelledError();
     }
-    let fullContent = "";
     let sseText = "";
     let runError = "";
+    const bufferedEvents: RunEvent[] = [];
+    let status: number | undefined;
+    const forwardEvent = (event: RunEvent) => {
+      // SSE text events feed real-time rendering; the authoritative
+      // content comes from the prompt response parts (they are identical,
+      // and the response is available even without an SSE subscription).
+      if (event.type === "text") {
+        const part = event.part as { text?: string } | undefined;
+        if (part?.text) sseText += part.text;
+      } else if (event.type === "error") {
+        // Surface model/server errors (e.g. unsupported model, provider
+        // 400) to the caller when there is no content to show instead of
+        // silently returning an empty reply.
+        const err = event.error as
+          | { name?: string; message?: string; data?: { message?: string } }
+          | undefined;
+        const msg = err?.data?.message ?? err?.message ?? err?.name ?? "";
+        if (msg) runError = runError ? `${runError}\n${msg}` : msg;
+      }
+      opts.onEvent?.(event as Record<string, unknown>);
+    };
+    const controller = new AbortController();
+    const signal = controller.signal;
     const state: RunState = {
-      chatId,
       sessionId,
-      onEvent: (event: RunEvent) => {
-        // SSE text events feed real-time rendering; the authoritative
-        // content comes from the prompt response parts (they are identical,
-        // and the response is available even without an SSE subscription).
-        if (event.type === "text") {
-          const part = event.part as { text?: string } | undefined;
-          if (part?.text) sseText += part.text;
-        } else if (event.type === "error") {
-          // Surface model/server errors (e.g. unsupported model, provider
-          // 400) to the caller when there is no content to show instead of
-          // silently returning an empty reply.
-          const err = event.error as
-            | { name?: string; message?: string; data?: { message?: string } }
-            | undefined;
-          const msg = err?.data?.message ?? err?.message ?? err?.name ?? "";
-          if (msg) runError = runError ? `${runError}\n${msg}` : msg;
+      target: { url: this.server.url, workdir: this.server.workdir },
+      stop: (reason) => controller.abort(reason),
+      onEvent(event) {
+        if (status === undefined) {
+          if (bufferedEvents.length === PRE_RESPONSE_EVENT_LIMIT) {
+            bufferedEvents.shift();
+          }
+          bufferedEvents.push(event);
+        } else if (status === 200) {
+          forwardEvent(event);
         }
-        opts.onEvent?.(event as Record<string, unknown>);
       },
     };
     this.runs.set(sessionId, state);
-    this.chatRuns.set(chatId, sessionId);
+    this.chatRuns.set(chatId, state);
 
-    const controller = new AbortController();
-    let pendingError: Error | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    if (this.runTimeoutMs > 0) {
-      timer = setTimeout(() => {
-        pendingError = new Error(
-          `mimo run timed out after ${this.runTimeoutMs}ms`,
-        );
-        this.runs.delete(sessionId);
-        this.chatRuns.delete(chatId);
-        controller.abort();
-        // Dropped asks never publish permission.replied; expire them.
-        this.forgetPendingAsks(sessionId);
-        this.abortSession(sessionId).catch(() => {});
-      }, this.runTimeoutMs);
-    }
-
     const finish = () => {
-      this.runs.delete(sessionId);
-      if (this.chatRuns.get(chatId) === sessionId) this.chatRuns.delete(chatId);
+      if (this.runs.get(sessionId) === state) this.runs.delete(sessionId);
+      if (this.chatRuns.get(chatId) === state) this.chatRuns.delete(chatId);
       if (timer) clearTimeout(timer);
     };
+
+    if (this.runTimeoutMs > 0) {
+      timer = setTimeout(() => {
+        if (status !== 200) {
+          controller.abort(
+            new Error(
+              status === 202
+                ? `Timed out waiting for queued task after ${this.runTimeoutMs}ms. MiMo may still run it.`
+                : `mimo run timed out after ${this.runTimeoutMs}ms. MiMo may still run it.`,
+            ),
+          );
+          return;
+        }
+        controller.abort(
+          new Error(`mimo run timed out after ${this.runTimeoutMs}ms`),
+        );
+        // Dropped asks never publish permission.replied; expire them.
+        this.forgetPendingAsks(sessionId);
+        state.abortRequest ??= this.abortSession(
+          sessionId,
+          state.target,
+          AbortSignal.timeout(10_000),
+        );
+        void state.abortRequest.catch(() => {});
+      }, this.runTimeoutMs);
+    }
 
     try {
       const body: Record<string, unknown> = {
@@ -806,28 +963,48 @@ export class MimoClient {
       if (opts.model) body.model = parseModel(opts.model);
       if (opts.agent) body.agent = opts.agent;
       if (opts.variant) body.variant = opts.variant;
+      const endpoint = `/session/${encodeURIComponent(sessionId)}`;
       const response = (await this.request(
-        `/session/${encodeURIComponent(sessionId)}/message`,
+        `${endpoint}/message`,
         "POST",
         body,
         {
-          signal: controller.signal,
+          signal,
+          target: state.target,
+          onStatus(code) {
+            status = code;
+            // Session-wide events from a previous turn can arrive before the
+            // 202 acknowledgement. Only admit events for a synchronous run.
+            if (code === 200) bufferedEvents.forEach(forwardEvent);
+            bufferedEvents.length = 0;
+          },
         },
-      )) as
-        | {
-            info?: {
-              error?: {
-                name?: string;
-                message?: string;
-                data?: { message?: string };
-              };
-            };
-            parts?: Array<{
-              type?: string;
-              text?: string;
-            }>;
-          }
-        | undefined;
+      )) as PromptMessage | undefined;
+      signal.throwIfAborted();
+      if (status === 202) {
+        if (
+          typeof response?.receiptId !== "string" ||
+          !response.receiptId ||
+          response.info?.role !== "user" ||
+          typeof response.info.id !== "string" ||
+          !response.info.id ||
+          response.info.sessionID !== sessionId
+        ) {
+          throw new Error("MiMo returned an invalid queue acknowledgement");
+        }
+        opts.onQueued?.();
+        const content = await this.waitForReceipt({
+          sessionId,
+          receiptId: response.receiptId,
+          inputMessageId: response.info.id,
+          signal,
+          target: state.target,
+        });
+        return { content, sessionId, queued: true };
+      }
+      if (status === 204 || response?.info?.role === "user") {
+        throw new Error("MiMo did not produce a reply for this turn");
+      }
       // The server reports model/provider failures inside the response
       // message's info.error (HTTP 200) — surface them when there is no
       // content to show.
@@ -840,41 +1017,138 @@ export class MimoClient {
       // The response message carries the authoritative parts; use them for
       // the final content (falling back to SSE-accumulated text if a server
       // omits them).
-      let responseHasText = false;
-      if (Array.isArray(response?.parts)) {
-        for (const part of response.parts) {
-          if (part.type === "text" && typeof part.text === "string") {
-            fullContent += part.text;
-            responseHasText = true;
-          }
-        }
-      }
       // The prompt response returns once the run completes; give the SSE
       // stream a moment to deliver the trailing parts.
-      await sleep(300);
-      if (!responseHasText) fullContent = sseText;
-    } catch (err) {
+      await delay(300, undefined, { signal });
+      const fullContent = messageText(response) ?? sseText;
+      if (!fullContent && runError) throw new Error(runError.slice(0, 500));
+      if (!fullContent) {
+        // Serve < 0.1.10 can answer 200 with an empty body for a missing session.
+        const exists = await this.sessionExists(sessionId, {
+          signal,
+          target: state.target,
+        });
+        signal.throwIfAborted();
+        if (!exists) throw new SessionNotFoundError(endpoint);
+      }
+      return { content: fullContent, sessionId };
+    } finally {
+      // Keep the session occupied until an in-flight abort finishes. A
+      // newer prompt could otherwise be stopped by the previous run's abort.
+      await state.abortRequest?.catch(() => {});
       finish();
-      if (pendingError) throw pendingError;
-      throw err;
+      signal.throwIfAborted();
     }
-
-    finish();
-    if (pendingError) throw pendingError;
-    if (!fullContent && runError) throw new Error(runError.slice(0, 500));
-    if (!fullContent) {
-      // serve < v0.1.10 answers 200 with an empty body for a missing
-      // session instead of 404; verify the session still exists so the
-      // stale-session retry in sendMessage can kick in.
-      const exists = await this.sessionExists(sessionId).catch(() => true);
-      if (!exists) throw new SessionNotFoundError(`/session/${sessionId}`);
-    }
-    return { content: fullContent, sessionId };
   }
 
-  private async sessionExists(sessionId: string): Promise<boolean> {
+  private async waitForReceipt({
+    sessionId,
+    receiptId,
+    inputMessageId,
+    signal,
+    target,
+  }: {
+    sessionId: string;
+    receiptId: string;
+    inputMessageId: string;
+    signal: AbortSignal;
+    target: RequestTarget;
+  }): Promise<string> {
+    const endpoint = `/session/${encodeURIComponent(sessionId)}`;
+    const path = `${endpoint}/receipt/${encodeURIComponent(receiptId)}`;
+    const init = { signal, target };
     try {
-      await this.request(`/session/${encodeURIComponent(sessionId)}`, "GET");
+      for (;;) {
+        const receipt = (await this.readQueuedResult(path, init)) as
+          | PromptReceipt
+          | undefined;
+        if (
+          receipt?.id !== receiptId ||
+          receipt.inputMessageID !== inputMessageId ||
+          receipt.lane?.sessionID !== sessionId ||
+          receipt.lane.agentID !== "main"
+        ) {
+          throw new Error("Invalid queue receipt");
+        }
+        if (receipt.state === "accepted" || receipt.state === "claimed") {
+          await delay(500, undefined, { signal });
+          continue;
+        }
+        if (receipt.state !== "settled" || receipt.outcome !== "success") {
+          const detail =
+            typeof receipt.error === "string" && receipt.error.trim()
+              ? receipt.error.slice(0, 500)
+              : (receipt.outcome ?? receipt.state ?? "unknown outcome");
+          throw new Error(`Queued task did not complete: ${detail}`);
+        }
+
+        // The delivery ID is the first assistant step that saw the input.
+        // Only a terminal reply to our exact user message can be forwarded.
+        const id = receipt.deliveryMessageID;
+        if (typeof id !== "string" || !id) return "";
+        const message = (await this.readQueuedResult(
+          `${endpoint}/message/${encodeURIComponent(id)}`,
+          init,
+        ).catch((err) => {
+          if (err instanceof SessionNotFoundError) return undefined;
+          throw err;
+        })) as PromptMessage | undefined;
+        if (
+          message?.info?.id === id &&
+          message.info.sessionID === sessionId &&
+          message.info.role === "assistant" &&
+          message.info.parentID === inputMessageId &&
+          message.info.finish === "stop" &&
+          !message.info.error
+        ) {
+          return messageText(message) ?? "";
+        }
+        return "";
+      }
+    } catch (err) {
+      // Admission already succeeded. Never retry the message if a subsequent
+      // read fails with the statuses used for legacy prompt retries.
+      if (
+        err instanceof SessionNotFoundError ||
+        err instanceof SessionBusyError
+      ) {
+        throw new Error(`Could not get queued task result: ${err.message}`, {
+          cause: err,
+        });
+      }
+      throw err;
+    }
+  }
+
+  private async readQueuedResult(
+    path: string,
+    init: { signal: AbortSignal; target: RequestTarget },
+  ): Promise<unknown> {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await this.request(path, "GET", undefined, init);
+      } catch (err) {
+        const retryable =
+          err instanceof TypeError ||
+          (err instanceof ServerResponseError &&
+            [502, 503, 504].includes(err.status));
+        if (!retryable || attempt === 3) throw err;
+        await delay(500 * 2 ** attempt, undefined, { signal: init.signal });
+      }
+    }
+  }
+
+  private async sessionExists(
+    sessionId: string,
+    init: { signal: AbortSignal; target: RequestTarget },
+  ): Promise<boolean> {
+    try {
+      await this.request(
+        `/session/${encodeURIComponent(sessionId)}`,
+        "GET",
+        undefined,
+        init,
+      );
       return true;
     } catch (err) {
       if (err instanceof SessionNotFoundError) return false;
@@ -885,8 +1159,8 @@ export class MimoClient {
 
   /** Cancel the running task for a chat, if any. */
   async abort(chatId: string): Promise<boolean> {
-    const sessionId = this.chatRuns.get(chatId);
-    if (!sessionId) {
+    const state = this.chatRuns.get(chatId);
+    if (!state) {
       // The run may not be registered yet (session creation in flight); mark
       // the chat so sendMessage aborts before prompting instead of letting
       // the task start.
@@ -896,20 +1170,36 @@ export class MimoClient {
       }
       return false;
     }
-    this.runs.delete(sessionId);
-    this.chatRuns.delete(chatId);
+    const { sessionId } = state;
+    state.abortRequest ??= this.abortSession(
+      sessionId,
+      state.target,
+      AbortSignal.timeout(10_000),
+    ).then(() => state.stop(new TaskCancelledError()));
+    const request = state.abortRequest;
+    try {
+      await request;
+    } catch (err) {
+      if (state.abortRequest === request) state.abortRequest = undefined;
+      throw err;
+    }
     // An aborted run never answers its outstanding asks; the server drops
     // them without publishing permission.replied, so forget them here to
     // keep pendingAsks from growing.
     this.forgetPendingAsks(sessionId);
-    await this.abortSession(sessionId).catch(() => {});
     return true;
   }
 
-  private async abortSession(sessionId: string): Promise<void> {
+  private async abortSession(
+    sessionId: string,
+    target?: RequestTarget,
+    signal?: AbortSignal,
+  ): Promise<void> {
     await this.request(
       `/session/${encodeURIComponent(sessionId)}/abort`,
       "POST",
+      undefined,
+      { target, signal },
     );
   }
 
@@ -917,16 +1207,16 @@ export class MimoClient {
 
   /** Open the SSE event stream and keep it alive with backoff reconnect. */
   async startEvents(): Promise<void> {
-    if (this.eventsRunning) return;
-    this.eventsRunning = true;
+    if (this.eventController) return;
     const controller = new AbortController();
     this.eventController = controller;
+    const { signal } = controller;
     let attempt = 0;
 
-    while (this.eventsRunning && !controller.signal.aborted) {
+    while (!signal.aborted) {
       try {
         const url = `${this.server.url}/event?directory=${encodeURIComponent(this.server.workdir)}`;
-        const res = await fetch(url, { signal: controller.signal });
+        const res = await fetch(url, { signal });
         if (!res.ok || !res.body) {
           throw new Error(`event stream status ${res.status}`);
         }
@@ -938,22 +1228,21 @@ export class MimoClient {
         // consumption.
         void this.ensureServerPolicy();
         for await (const event of parseSse(res.body)) {
-          if (!this.eventsRunning) break;
+          if (signal.aborted) break;
           this.routeEvent(event);
         }
       } catch (err) {
-        if (!this.eventsRunning) break;
+        if (signal.aborted) break;
         const message = err instanceof Error ? err.message : String(err);
         console.warn(`[mimo] event stream error: ${message}; reconnecting`);
-        const delay = Math.min(30_000, 1000 * 2 ** attempt);
+        const backoff = Math.min(30_000, 1000 * 2 ** attempt);
         attempt++;
-        await sleep(delay);
+        await delay(backoff, undefined, { signal }).catch(() => {});
       }
     }
   }
 
   async stopEvents(): Promise<void> {
-    this.eventsRunning = false;
     this.eventController?.abort();
     this.eventController = null;
   }
@@ -1028,11 +1317,16 @@ export class MimoClient {
     path: string,
     method: "GET" | "POST" | "DELETE",
     body?: unknown,
-    init?: { signal?: AbortSignal },
+    init?: {
+      signal?: AbortSignal;
+      target?: RequestTarget;
+      onStatus?: (status: number) => void;
+    },
   ): Promise<unknown> {
-    const url = `${this.server.url}${path}${
+    const target = init?.target ?? this.server;
+    const url = `${target.url}${path}${
       path.includes("?") ? "&" : "?"
-    }directory=${encodeURIComponent(this.server.workdir)}`;
+    }directory=${encodeURIComponent(target.workdir)}`;
     const res = await fetch(url, {
       method,
       headers:
@@ -1048,13 +1342,14 @@ export class MimoClient {
       // by the server operator). Explain the usual cause for external servers.
       if (res.status === 403 && !this.server.isManaged) {
         throw new Error(
-          `mimo server error 403: the directory "${this.server.workdir}" is outside the external server's working directory ` +
+          `mimo server error 403: the directory "${target.workdir}" is outside the external server's working directory ` +
             `(set MIMO_WORK_DIR to match, or start the external server with the same cwd)`,
         );
       }
       const detail = (await res.text()).slice(0, 200);
-      throw new Error(`mimo server error ${res.status}: ${detail}`);
+      throw new ServerResponseError(res.status, detail);
     }
+    init?.onStatus?.(res.status);
     // Whitespace-only bodies are real: serve 0.1.15 streams keep-alive
     // spaces while a run is in flight and writes nothing more when the run
     // fails before completing, so a failed prompt can answer 200 with " "

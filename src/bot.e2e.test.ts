@@ -7,6 +7,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import type { Bot } from "grammy";
+import type { Update } from "grammy/types";
 import { createBot } from "./bot.js";
 import type { Config } from "./config.js";
 import { MimoClient, MimoServer, resolveRealPath } from "./mimo.js";
@@ -233,6 +234,64 @@ describe("chat flow", () => {
     await first;
   });
 
+  it("protects an active session from a second Telegram chat", async () => {
+    fake.promptResponseDelayMs = 700;
+    const first = handleText("first chat");
+    await waitFor(() => fake.promptBodies.length === 1);
+    const sessionId = client.getSessionId("555") ?? "";
+    client.setSession("556", sessionId);
+    await bot.handleUpdate(textUpdate("second chat", ALLOWED, 556) as never);
+    expect(fake.promptBodies).toHaveLength(1);
+    expect(client.getChatIdForSession(sessionId)).toBe("555");
+    expect(sentTexts()).toContain(
+      "Error: That session is already running a task from Telegram.",
+    );
+    await first;
+  });
+
+  it("acknowledges a queued prompt before delivering its assistant reply", async () => {
+    fake.messageBehavior = "queued";
+    await handleText("queued user input");
+    expect(sentTexts()).toEqual([
+      "MiMo Code queued your message. Use /cancel to stop the session.",
+    ]);
+
+    fake.queuedDelivery = {
+      parts: [{ type: "text", text: "queued assistant reply" }],
+    };
+    fake.queuedReceipt = {
+      state: "settled",
+      outcome: "success",
+      deliveryMessageID: "msg_queued_reply",
+    };
+    await waitFor(() => sentTexts().includes("queued assistant reply"));
+    expect(sentTexts()).not.toContain("queued user input");
+    expect(fake.promptBodies).toHaveLength(1);
+  });
+
+  it("reports queue completion when there is no attributable final text", async () => {
+    fake.messageBehavior = "queued";
+    fake.queuedReceipt = { state: "settled", outcome: "success" };
+    await handleText("queued user input");
+    await waitFor(() => sentTexts().length === 2);
+    expect(sentTexts()[1]).toBe(
+      "The queued task completed. Open the session in MiMo Code to view the result.",
+    );
+  });
+
+  it("handles a later /cancel while the first update's receipt is pending", async () => {
+    fake.messageBehavior = "queued";
+    await handleText("queued user input");
+    await handleText("/cancel");
+    expect(sentTexts()).toEqual([
+      "MiMo Code queued your message. Use /cancel to stop the session.",
+      "Task cancelled.",
+    ]);
+    expect(
+      fake.requestLog.filter((request) => request.pathname.endsWith("/abort")),
+    ).toHaveLength(1);
+  });
+
   it("surfaces a mimo failure as a sanitized Error reply", async () => {
     fake.messageBehavior = "model-error";
     await handleText("hello");
@@ -447,6 +506,58 @@ describe("model and agent commands", () => {
     expect(fake.promptBodies[0].parts).toEqual([
       { type: "text", text: "build a to-do app" },
     ]);
+  });
+
+  it("rejects unavailable Agent selections and guides /compose on current servers", async () => {
+    fake.agents = [
+      { name: "build", mode: "primary" },
+      { name: "plan", mode: "primary" },
+    ];
+    await handleText("/use plan");
+    await handleText("/use");
+    const list = sentTexts().find((text) => text.includes("Agent</b>"));
+    expect(list).toContain("<code>build</code>");
+    expect(list).not.toContain("compose");
+
+    await handleText("/use compose");
+    expect(sentTexts().at(-1)).toContain("That agent is unavailable");
+    expect(client.getAgent("555")).toBe("plan");
+
+    await handleText("/compose build a to-do app");
+    expect(sentTexts().at(-1)).toContain("/compose-next skill");
+    expect(fake.promptBodies).toEqual([]);
+    expect(client.getAgent("555")).toBe("plan");
+
+    await handleText("/use build");
+    const message = "Use the /compose-next skill to build a to-do app.";
+    await handleText(message);
+    expect(fake.promptBodies[0]).toMatchObject({
+      agent: "build",
+      parts: [{ type: "text", text: message }],
+    });
+  });
+
+  it("keeps the current Agent when the server's Agent list cannot be loaded", async () => {
+    await handleText("/use plan");
+    fake.agents = undefined;
+
+    for (const command of [
+      "/use",
+      "/use build",
+      "/compose inspect the project",
+    ]) {
+      await handleText(command);
+      expect(sentTexts().at(-1)).toContain("Could not load agents");
+    }
+
+    expect(client.getAgent("555")).toBe("plan");
+    expect(fake.promptBodies).toEqual([]);
+  });
+
+  it("reports an empty Agent list without inventing available choices", async () => {
+    fake.agents = [];
+    await handleText("/use");
+    expect(sentTexts()).toEqual(["MiMo Code returned no selectable agents."]);
   });
 
   it("/max sets variant=max on the prompt", async () => {
@@ -802,6 +913,73 @@ describe("permission flow", () => {
 });
 
 describe("cancel semantics", () => {
+  it("continues polling after an Agent lookup stops responding", async () => {
+    fake.agentResponseDelayMs = 4000;
+    const task = handleText("/use plan");
+    await task;
+    expect(sentTexts()).toContain(
+      "Could not load agents from MiMo Code. Check /status and try again.",
+    );
+    expect(client.getAgent("555")).toBeUndefined();
+    await handleText("/cancel");
+    expect(sentTexts()).toContain("No task running.");
+  });
+
+  it("processes permission replies and /cancel behind a prompt in long polling", async () => {
+    fake.promptResponseDelayMs = 1200;
+    void client.startEvents();
+    await waitFor(() => fake.sseConnections > 0);
+    let polls = 0;
+    const batch = (...updates: Update[]) =>
+      ({ ok: true, result: updates }) as never;
+    bot.api.config.use(async (prev, method, payload, signal) => {
+      if (method !== "getUpdates") return prev(method, payload, signal);
+      if (++polls === 1) {
+        return batch({ ...textUpdate("stalled prompt"), update_id: 1 });
+      }
+      if (polls === 2) {
+        await waitFor(() => fake.promptBodies.length === 1);
+        fake.pushEvent({
+          type: "permission.asked",
+          properties: {
+            id: "perm-polling",
+            permission: "bash",
+            patterns: ["echo fixture"],
+            sessionID: client.getSessionId("555"),
+          },
+        });
+        const getButton = () =>
+          api.find(
+            (call) =>
+              call.method === "sendMessage" && call.payload.reply_markup,
+          )?.payload.reply_markup as
+            | { inline_keyboard: Array<Array<{ callback_data: string }>> }
+            | undefined;
+        await waitFor(() => !!getButton());
+        const button = getButton()?.inline_keyboard[0][0].callback_data ?? "";
+        return batch({ ...callbackUpdate(button), update_id: 2 });
+      }
+      if (polls === 3) {
+        return batch({ ...textUpdate("/cancel"), update_id: 3 });
+      }
+      await Bun.sleep(10);
+      return batch();
+    });
+    const polling = bot.start();
+    try {
+      await waitFor(() => sentTexts().includes("Task cancelled."), 800);
+      await waitFor(() => fake.disconnected === 1, 800);
+      expect(fake.aborted).toHaveLength(1);
+      expect(fake.permissionReplies).toEqual([
+        { id: "perm-polling", reply: "once" },
+      ]);
+      expect(sentTexts()).not.toContain("model answer");
+    } finally {
+      await bot.stop();
+      await polling;
+    }
+  });
+
   it("/cancel aborts the running task", async () => {
     const first = handleText("long task");
     await waitFor(() => fake.promptBodies.length > 0);

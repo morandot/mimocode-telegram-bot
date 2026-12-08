@@ -24,6 +24,7 @@ import {
   parseSse,
   resolveRealPath,
   SessionBusyError,
+  TaskCancelledError,
   toRunEvent,
 } from "./mimo.js";
 import { FakeMimoServe } from "./testing/fake-mimo-serve.js";
@@ -247,6 +248,196 @@ describe("SSE stream lifecycle", () => {
   });
 });
 
+describe("durable queued prompts", () => {
+  beforeEach(() => {
+    fake.version = "0.1.18";
+    fake.messageBehavior = "queued";
+    client.setSession("queued-chat", "ses_queued");
+    fake.sessions.set("ses_queued", { title: "Shared session" });
+  });
+
+  it("waits for settlement and never forwards the input or another turn's SSE", async () => {
+    fake.queueAcknowledgementDelayMs = 150;
+    fake.queuedDelivery = { parts: [{ type: "text", text: "actual reply" }] };
+    client.startEvents().catch(() => {});
+    await waitFor(() => fake.sseConnections > 0);
+    let queued = 0;
+    const events: unknown[] = [];
+    const result = client.sendMessage("queued-chat", "input only", {
+      onQueued: () => {
+        queued++;
+      },
+      onEvent: (event) => events.push(event),
+    });
+    const sendOtherTurn = () =>
+      fake.pushEvent({
+        type: "message.part.updated",
+        properties: {
+          part: {
+            sessionID: "ses_queued",
+            type: "text",
+            text: "another turn",
+            time: { end: 1 },
+          },
+        },
+      });
+    await waitFor(() => fake.promptBodies.length === 1);
+    sendOtherTurn();
+    await waitFor(() => queued === 1);
+    sendOtherTurn();
+    fake.queuedReceipt = {
+      state: "settled",
+      outcome: "success",
+      deliveryMessageID: "msg_queued_reply",
+    };
+    await expect(result).resolves.toEqual({
+      content: "actual reply",
+      sessionId: "ses_queued",
+      queued: true,
+    });
+    expect(events).toEqual([]);
+    expect(queued).toBe(1);
+    expect(fake.promptBodies).toHaveLength(1);
+    expect(fake.aborted).toEqual([]);
+  });
+
+  it("reports completion without text for an intermediate assistant step", async () => {
+    fake.queuedReceipt = {
+      state: "settled",
+      outcome: "success",
+      deliveryMessageID: "msg_queued_reply",
+    };
+    fake.queuedDelivery = {
+      info: {
+        id: "msg_queued_reply",
+        sessionID: "ses_queued",
+        parentID: "msg_queued_input",
+        role: "assistant",
+        finish: "tool-calls",
+      },
+      parts: [{ type: "text", text: "intermediate text" }],
+    };
+    await expect(client.sendMessage("queued-chat", "input")).resolves.toEqual({
+      content: "",
+      sessionId: "ses_queued",
+      queued: true,
+    });
+  });
+
+  it("reports completion without text when the delivery message was removed", async () => {
+    fake.queuedReceipt = {
+      state: "settled",
+      outcome: "success",
+      deliveryMessageID: "msg_queued_reply",
+    };
+    await expect(client.sendMessage("queued-chat", "input")).resolves.toEqual({
+      content: "",
+      sessionId: "ses_queued",
+      queued: true,
+    });
+  });
+
+  it("surfaces a failed receipt without retrying the admitted message", async () => {
+    fake.queuedReceipt = {
+      state: "settled",
+      outcome: "assistant_error",
+      error: "Provider unavailable",
+    };
+    await expect(client.sendMessage("queued-chat", "input")).rejects.toThrow(
+      "Provider unavailable",
+    );
+    expect(fake.promptBodies).toHaveLength(1);
+  });
+
+  it("does not resubmit when a receipt disappears", async () => {
+    fake.queuedReceipt = null;
+    await expect(client.sendMessage("queued-chat", "input")).rejects.toThrow(
+      "Could not get queued task result",
+    );
+    expect(fake.promptBodies).toHaveLength(1);
+    expect(fake.sessionCreates).toBe(0);
+  });
+
+  it("recovers a transient receipt error without resubmitting the prompt", async () => {
+    fake.queuedReceipt = { state: "settled", outcome: "success" };
+    fake.temporaryReceiptFailures = 1;
+    await expect(
+      client.sendMessage("queued-chat", "input"),
+    ).resolves.toMatchObject({
+      queued: true,
+    });
+    expect(fake.promptBodies).toHaveLength(1);
+    expect(fake.temporaryReceiptFailures).toBe(0);
+  });
+
+  it("stops waiting on timeout without aborting a shared session", async () => {
+    const timeoutConfig = { ...config, runTimeoutMs: 200 };
+    const timeoutClient = new MimoClient(timeoutConfig, server);
+    timeoutClient.setSession("queued-chat", "ses_queued");
+    let queued = false;
+    await expect(
+      timeoutClient.sendMessage("queued-chat", "input", {
+        onQueued: () => {
+          queued = true;
+        },
+      }),
+    ).rejects.toThrow("Timed out waiting for queued task");
+    expect(queued).toBe(true);
+    expect(fake.aborted).toEqual([]);
+    expect(await timeoutClient.abort("queued-chat")).toBe(false);
+  });
+
+  it("leaves a shared session running when the 202 only arrives after the timeout", async () => {
+    fake.queueAcknowledgementDelayMs = 400;
+    const timeoutClient = new MimoClient(
+      { ...config, runTimeoutMs: 150 },
+      server,
+    );
+    timeoutClient.setSession("queued-chat", "ses_queued");
+    await expect(
+      timeoutClient.sendMessage("queued-chat", "input"),
+    ).rejects.toThrow("MiMo may still run it");
+    expect(fake.promptBodies).toHaveLength(1);
+    expect(fake.aborted).toEqual([]);
+  });
+
+  it("explicitly aborts the session and stops waiting when cancelled", async () => {
+    fake.abortResponseDelayMs = 650;
+    let queued = false;
+    const result = client
+      .sendMessage("queued-chat", "input", {
+        onQueued: () => {
+          queued = true;
+        },
+      })
+      .catch((err) => err);
+    await waitFor(() => queued);
+    const cancelled = client.abort("queued-chat");
+    await waitFor(() => fake.aborted.length > 0);
+    // Receipt polling observes the server cancellation before the abort
+    // acknowledgement. The command still owns the cancellation notice.
+    fake.queuedReceipt = { state: "cancelled", outcome: "never_ran" };
+    expect(await cancelled).toBe(true);
+    expect(await result).toBeInstanceOf(TaskCancelledError);
+    expect(fake.aborted).toEqual(["ses_queued"]);
+    expect(await client.abort("queued-chat")).toBe(false);
+  });
+
+  it("does not retry or report a reply when MiMo admits no turn", async () => {
+    fake.messageBehavior = "204";
+    let queued = false;
+    await expect(
+      client.sendMessage("queued-chat", "input", {
+        onQueued: () => {
+          queued = true;
+        },
+      }),
+    ).rejects.toThrow("MiMo did not produce a reply");
+    expect(queued).toBe(false);
+    expect(fake.promptBodies).toHaveLength(1);
+  });
+});
+
 // ── real 0.1.15 event fixtures ──────────────────────────
 
 describe("real 0.1.15 event fixtures", () => {
@@ -341,6 +532,21 @@ describe("real 0.1.15 event fixtures", () => {
     const result = await client.sendMessage("chat1", "go");
     expect(result.content).toBe("recovered");
     expect(fake.aborted).toEqual(["sess-busy"]);
+  });
+
+  it("reserves the session across the legacy abort and retry", async () => {
+    client.setSession("chat1", "sess-busy");
+    client.setSession("chat2", "sess-busy");
+    fake.messageBehavior = "409-then-resolve";
+    fake.abortResponseDelayMs = 300;
+    fake.responseParts = [{ type: "text", text: "recovered" }];
+    const first = client.sendMessage("chat1", "first chat");
+    await waitFor(() => fake.aborted.length === 1);
+    await expect(client.sendMessage("chat2", "second chat")).rejects.toThrow(
+      "already running a task",
+    );
+    expect((await first).content).toBe("recovered");
+    expect(fake.promptBodies).toHaveLength(2);
   });
 
   it("reports SessionBusyError when the second attempt also 409s", async () => {

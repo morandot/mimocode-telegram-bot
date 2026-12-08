@@ -10,6 +10,7 @@ import {
   type PermissionRequest,
   type SendMessageOpts,
   SessionNotFoundError,
+  TaskCancelledError,
 } from "./mimo.js";
 
 export function checkAuth(
@@ -467,6 +468,28 @@ export function createBot(
       return;
     }
     processing.add(chatId);
+
+    // Long polling processes updates serially. The task must run in the
+    // background so /cancel and permission callbacks can reach the bot.
+    let releaseUpdate = () => {};
+    const queued = new Promise<void>((resolve) => {
+      releaseUpdate = resolve;
+    });
+    const task = finishMimoCommand(ctx, chatId, text, opts, releaseUpdate);
+    if (bot.isRunning()) {
+      void task.catch((err) => console.error("[bot] Task failed:", err));
+      return;
+    }
+    await Promise.race([task, queued]);
+  }
+
+  async function finishMimoCommand(
+    ctx: Context,
+    chatId: string,
+    text: string,
+    opts: MimoRunOpts,
+    releaseUpdate: () => void,
+  ) {
     const startTime = Date.now();
 
     // Keep the "typing…" indicator alive while mimo is working.
@@ -481,6 +504,7 @@ export function createBot(
     }, 4000);
     bot.api.sendChatAction(chatId, "typing").catch(typingWarn);
 
+    let queueNotice: Promise<unknown> | undefined;
     try {
       const sawAnyEvent = { value: false };
       const onEvent = (event: Record<string, unknown>) => {
@@ -523,10 +547,25 @@ export function createBot(
       const mergedOpts: SendMessageOpts = {
         ...opts.mimoOpts,
         onEvent,
+        onQueued: () => {
+          queueNotice = ctx
+            .reply(
+              "MiMo Code queued your message. Use /cancel to stop the session.",
+            )
+            .catch(() => {})
+            .finally(releaseUpdate);
+        },
       };
       const result = await mimo.sendMessage(chatId, text, mergedOpts);
+      await queueNotice;
 
       if (!result.content) {
+        if (result.queued) {
+          await ctx.reply(
+            "The queued task completed. Open the session in MiMo Code to view the result.",
+          );
+          return;
+        }
         // A run can complete with no parts, no info.error and no
         // session.error at all — observed on serve 0.1.15 when the
         // configured provider is dead (e.g. the MiMo free API sunset).
@@ -560,6 +599,8 @@ export function createBot(
         `[${new Date().toISOString()}] ${opts.logPrefix} chat=${chatId} time=${elapsed}s`,
       );
     } catch (err) {
+      await queueNotice;
+      if (err instanceof TaskCancelledError) return;
       const msg = err instanceof Error ? err.message : String(err);
       try {
         await ctx.reply(`Error: ${sanitizeError(msg)}`);
@@ -702,8 +743,8 @@ export function createBot(
         `/sessions — List sessions (reply number to switch)\n` +
         `/delete — Delete a session\n\n` +
         `<b>Modes</b>\n` +
-        `/use — Switch agent (build/plan/compose)\n` +
-        `/compose — Compose mode workflow\n` +
+        `/use — List and switch available agents\n` +
+        `/compose — Run the legacy Compose agent if available\n` +
         `/max — Max parallel sampling\n` +
         `/think — Run with thinking mode\n\n` +
         `<b>Info</b>\n` +
@@ -726,9 +767,19 @@ export function createBot(
   bot.command("new", async (ctx) => {
     if (!checkAuth(ctx, config)) return;
     const chatId = String(ctx.chat.id);
+    if (processing.has(chatId)) {
+      await ctx.reply(
+        "Task running. Wait or /cancel before starting a new session.",
+      );
+      return;
+    }
 
     const oldSession = mimo.getSessionId(chatId);
     if (oldSession) {
+      if (mimo.isSessionRunning(oldSession)) {
+        await ctx.reply("This session is running a Telegram task.");
+        return;
+      }
       try {
         await mimo.deleteSession(oldSession);
       } catch (err) {
@@ -868,26 +919,41 @@ export function createBot(
     await ctx.reply(`Model → <code>${target}</code>`, { parse_mode: "HTML" });
   });
 
+  async function loadSelectableAgents(
+    ctx: Context,
+  ): Promise<string[] | undefined> {
+    try {
+      return await mimo.listAgents();
+    } catch (err) {
+      console.warn(
+        `[bot] failed to list agents: ${err instanceof Error ? err.message : err}`,
+      );
+      await ctx.reply(
+        "Could not load agents from MiMo Code. Check /status and try again.",
+      );
+      return undefined;
+    }
+  }
+
   // ── /use ───────────────────────────────────────────
   bot.command("use", async (ctx) => {
     if (!checkAuth(ctx, config)) return;
     const chatId = String(ctx.chat.id);
     const target = ctx.match?.trim();
 
+    const agents = await loadSelectableAgents(ctx);
+    if (!agents) return;
+
+    if (agents.length === 0) {
+      await ctx.reply("MiMo Code returned no selectable agents.");
+      return;
+    }
+
     if (!target) {
-      const current = mimo.getAgent(chatId) ?? "build";
-      let agents: string[] = [];
-      try {
-        agents = await mimo.listAgents();
-      } catch (err) {
-        console.warn(
-          `[bot] failed to list agents: ${err instanceof Error ? err.message : err}`,
-        );
-      }
-      const list =
-        agents.length > 0
-          ? agents.map((a) => `• <code>${a}</code>`).join("\n")
-          : `• <code>build</code>\n• <code>plan</code>\n• <code>compose</code>`;
+      const current = escapeHtml(mimo.getAgent(chatId) ?? "server default");
+      const list = agents
+        .map((agent) => `• <code>${escapeHtml(agent)}</code>`)
+        .join("\n");
       await ctx.reply(
         `<b>Agent</b>: <code>${current}</code>\n\n${list}\n\nUsage: /use &lt;agent&gt;`,
         {
@@ -897,19 +963,34 @@ export function createBot(
       return;
     }
 
+    if (!agents.includes(target)) {
+      await ctx.reply(
+        "That agent is unavailable. Send /use to list available agents.",
+      );
+      return;
+    }
+
     mimo.setAgent(chatId, target);
-    await ctx.reply(`Agent → <code>${target}</code>`, { parse_mode: "HTML" });
+    await ctx.reply(`Agent → <code>${escapeHtml(target)}</code>`, {
+      parse_mode: "HTML",
+    });
   });
 
   // ── /compose ─────────────────────────────────────────
   bot.command("compose", async (ctx) => {
     if (!checkAuth(ctx, config)) return;
+    const agents = await loadSelectableAgents(ctx);
+    if (!agents) return;
+    if (!agents.includes("compose")) {
+      await ctx.reply(
+        "This server does not provide the legacy Compose agent. If it has the compose-next skill, select /use build and send a message such as “Use the /compose-next skill to build a to-do app.”",
+      );
+      return;
+    }
+
     const text = ctx.match?.trim();
     if (!text) {
-      await ctx.reply(
-        `Usage: /compose &lt;your idea&gt;\n\n` +
-          `Runs: plan → code → test → review`,
-      );
+      await ctx.reply("Usage: /compose <your idea>");
       return;
     }
     await runMimoCommand(ctx, text, {
@@ -964,6 +1045,15 @@ export function createBot(
       await ctx.reply("No active session to delete.");
       return;
     }
+    if (
+      mimo.isSessionRunning(target) ||
+      (target === mimo.getSessionId(chatId) && processing.has(chatId))
+    ) {
+      await ctx.reply(
+        "Task running. Wait or /cancel before deleting the session.",
+      );
+      return;
+    }
 
     try {
       await mimo.deleteSession(target);
@@ -995,15 +1085,20 @@ export function createBot(
     const hadWaitEntry = waitingForFolderName.has(chatId);
     waitingForFolderName.delete(chatId);
     pendingFolderName.delete(chatId);
-    const aborted = await mimo.abort(chatId);
+    let aborted: boolean;
+    try {
+      aborted = await mimo.abort(chatId);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      await ctx.reply(`Could not cancel the task: ${sanitizeError(message)}`);
+      return;
+    }
     if (aborted) {
-      processing.delete(chatId);
       const parts = ["Task cancelled."];
       if (hadWaitEntry) parts.push("Folder creation also cancelled.");
       await ctx.reply(parts.join(" "));
     } else if (processing.has(chatId)) {
-      processing.delete(chatId);
-      await ctx.reply("Task cancelled (process already finished).");
+      await ctx.reply("The task is finishing.");
     } else if (hadWaitEntry) {
       await ctx.reply("Folder creation cancelled.");
     } else {
@@ -1077,6 +1172,12 @@ export function createBot(
     if (num >= 1 && text === String(num)) {
       const entry = lastSessions.get(chatId);
       if (entry && num <= entry.sessions.length) {
+        if (processing.has(chatId)) {
+          await ctx.reply(
+            "Task running. Wait or /cancel before switching sessions.",
+          );
+          return;
+        }
         const target = entry.sessions[num - 1];
         mimo.setSession(chatId, target.id);
         await ctx.reply(
@@ -1288,6 +1389,13 @@ export function createBot(
       }
 
       if (action === "sel") {
+        if (processing.size > 0) {
+          await ctx.answerCallbackQuery({
+            text: "Wait for active tasks before switching the workspace.",
+            show_alert: true,
+          });
+          return;
+        }
         // F2: guard setWorkDir to stay inside workspace root. The callback is
         // answered exactly once — failure paths use reply() so the alert is
         // not swallowed by a second answerCallbackQuery.

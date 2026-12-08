@@ -42,9 +42,17 @@ export class FakeMimoServe {
     | "404"
     | "409"
     | "409-then-resolve"
+    | "queued"
+    | "204"
     | "model-error"
     | "stale-200"
     | "whitespace-only" = "resolve";
+  queueAcknowledgementDelayMs = 0;
+  promptResponseDelayMs = 10;
+  queuedReceipt: Record<string, unknown> | null = { state: "accepted" };
+  temporaryReceiptFailures = 0;
+  queuedDelivery: Record<string, unknown> | null = null;
+  abortResponseDelayMs = 0;
   /**
    * GET /session/{id} answers for known ids and 404s for unknown ones —
    * real serve always knows its sessions. Flip to false to simulate a
@@ -65,6 +73,15 @@ export class FakeMimoServe {
   /** Requests whose client disconnected before completion. */
   disconnected = 0;
   version = "0.1.15";
+  unavailableHealthChecks = 0;
+  agentResponseDelayMs = 0;
+  agents: Array<{ name: string; mode: string }> | undefined = [
+    { name: "build", mode: "primary" },
+    { name: "plan", mode: "primary" },
+    { name: "compose", mode: "primary" },
+    { name: "explorer", mode: "subagent" },
+    { name: "general", mode: "all" },
+  ];
   /** POST /permission/ask-timeout bodies (policy probe). */
   askTimeouts: Array<number | null> = [];
   /** POST /question/never-ask bodies (policy probe). */
@@ -153,6 +170,12 @@ export class FakeMimoServe {
     });
 
     if (method === "GET" && url.pathname === "/global/health") {
+      if (this.unavailableHealthChecks > 0) {
+        this.unavailableHealthChecks--;
+        res.writeHead(503);
+        res.end();
+        return;
+      }
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ healthy: true, version: this.version }));
       return;
@@ -205,6 +228,47 @@ export class FakeMimoServe {
       return;
     }
 
+    const receiptRoute = /^\/session\/([^/]+)\/receipt\/receipt-fixture$/.exec(
+      url.pathname,
+    );
+    if (method === "GET" && receiptRoute && this.queuedReceipt) {
+      if (this.temporaryReceiptFailures > 0) {
+        this.temporaryReceiptFailures--;
+        res.writeHead(503);
+        res.end();
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          id: "receipt-fixture",
+          lane: { sessionID: receiptRoute[1], agentID: "main" },
+          inputMessageID: "msg_queued_input",
+          ...this.queuedReceipt,
+        }),
+      );
+      return;
+    }
+
+    const deliveryRoute =
+      /^\/session\/([^/]+)\/message\/msg_queued_reply$/.exec(url.pathname);
+    if (method === "GET" && deliveryRoute && this.queuedDelivery) {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          info: {
+            id: "msg_queued_reply",
+            parentID: "msg_queued_input",
+            sessionID: deliveryRoute[1],
+            role: "assistant",
+            finish: "stop",
+          },
+          ...this.queuedDelivery,
+        }),
+      );
+      return;
+    }
+
     if (
       method === "GET" &&
       url.pathname.startsWith("/session/") &&
@@ -239,6 +303,29 @@ export class FakeMimoServe {
     ) {
       const body = await readJson(req);
       this.promptBodies.push(body);
+      if (this.messageBehavior === "204") {
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+      if (this.messageBehavior === "queued") {
+        const sessionID = url.pathname.slice(
+          "/session/".length,
+          -"/message".length,
+        );
+        if (this.queueAcknowledgementDelayMs > 0) {
+          await sleep(this.queueAcknowledgementDelayMs);
+        }
+        res.writeHead(202, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            info: { id: "msg_queued_input", sessionID, role: "user" },
+            parts: body.parts,
+            receiptId: "receipt-fixture",
+          }),
+        );
+        return;
+      }
       if (this.messageBehavior === "404") {
         res.writeHead(404, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ error: "Session not found" }));
@@ -260,9 +347,8 @@ export class FakeMimoServe {
         return;
       }
       if (this.messageBehavior === "hang") {
-        // Never answer. The client disconnect (timeout abort) closes the
-        // response before it ends — the same signal upstream's
-        // SessionRoutes.prompt.disconnect listens on.
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.write(" ");
         res.on("close", () => {
           if (!res.writableEnded) this.disconnected++;
         });
@@ -301,8 +387,11 @@ export class FakeMimoServe {
       // resolve: stream keep-alive whitespace like the real server, then the
       // JSON envelope. Whitespace around JSON is legal and must parse.
       res.writeHead(200, { "Content-Type": "application/json" });
+      res.on("close", () => {
+        if (!res.writableEnded) this.disconnected++;
+      });
       res.write(" ");
-      await sleep(10);
+      await sleep(this.promptResponseDelayMs);
       res.end(` ${JSON.stringify({ parts: this.responseParts })} `);
       return;
     }
@@ -314,6 +403,7 @@ export class FakeMimoServe {
     ) {
       const id = url.pathname.slice("/session/".length, -"/abort".length);
       this.aborted.push(id);
+      if (this.abortResponseDelayMs > 0) await sleep(this.abortResponseDelayMs);
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify(true));
       return;
@@ -351,16 +441,14 @@ export class FakeMimoServe {
     }
 
     if (method === "GET" && url.pathname === "/agent") {
+      if (this.agentResponseDelayMs > 0) await sleep(this.agentResponseDelayMs);
+      if (this.agents === undefined) {
+        res.writeHead(503);
+        res.end();
+        return;
+      }
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(
-        JSON.stringify([
-          { name: "build", mode: "primary" },
-          { name: "plan", mode: "primary" },
-          { name: "compose", mode: "primary" },
-          { name: "explorer", mode: "subagent" },
-          { name: "general", mode: "all" },
-        ]),
-      );
+      res.end(JSON.stringify(this.agents));
       return;
     }
 
