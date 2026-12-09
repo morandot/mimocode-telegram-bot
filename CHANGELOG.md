@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.3.2 - 2026-12-09
+
+### Compatibility (serve 0.1.15 → 0.1.18)
+
+- serve 0.1.16+ queue protocol: the synchronous prompt route can now return HTTP 202 with a `receiptId` when the session is busy, instead of rejecting the turn. The bot tracks the receipt at `GET /session/:id/receipt/:receiptId`, treats `deliveryMessageID` as the assistant step that consumed the input, and only forwards a final reply that can be attributed to that delivery. Disconnecting the HTTP request leaves admitted work running on the server, so a timeout while waiting stops waiting without aborting a session that other clients may be using.
+- Legacy serve 0.1.15 behaviour is preserved: a 409 `SessionBusyError` still aborts the stuck runner and retries once, with the session reserved across the abort and retry so no overlapping turn is submitted.
+- HTTP statuses are recorded before error mapping (`ServerResponseError`), so an external 403 directory rejection is no longer mistaken for unknown admission, and a prompt is never resubmitted after an ambiguous failure.
+
+### Features
+
+- **Queued prompts.** A message sent to a busy session is acknowledged as queued, the Telegram long-poll keeps answering `/cancel` and permission callbacks while the turn runs in the background, and the receipt is tracked until the server reports an outcome and its settled reply can be attributed. When no attributable final reply exists, the bot tells the user to open the session in MiMo Code instead of guessing.
+- **Unconfirmed-work protection.** If a turn times out before admission is confirmed, or its receipt is malformed, unknown, or disappears while the session still exists, the bot keeps the session protected (`detachedTurns`): sending, switching, deleting, or changing workdir is refused until `/cancel` aborts the whole session. A confirmed server-side deletion clears the protection. `/cancel` on an unconfirmed or vanished receipt aborts the session rather than reporting the task as finished.
+- **Agent catalog validation.** `/use` now lists the agents the server actually offers and rejects an unavailable selection; `/compose` explains when the legacy Compose agent is absent (removed upstream in 0.1.16) and points to the `compose-next` skill via `/use build`. `/status` and help text match the live catalog.
+- **Lifecycle hardening.** Managed-server readiness is verified against the spawned process, SSE reconnects when the workspace changes, and SIGTERM/SIGINT during startup shut the spawned server down instead of leaving an orphan or exiting silently.
+
+### Fixes
+
+- Rejected and invalid queued receipts are recovered from without resubmitting the prompt or losing the ability to cancel: the admission state stays "unknown" and cancellable until the server confirms an outcome.
+- Workdir selection rechecks settled receipts instead of blocking forever on stale local state.
+
+### Documentation
+
+- Test target corrected to MiMo Code v0.1.18 (v0.1.15 remains supported for the busy-retry path); new queue and cancellation semantics documented in `README.md` and `docs/USAGE.md`, and the 0.1.16+ queue protocol recorded in `AGENTS.md`.
+
+### Tests
+
+- 306 tests pass (`bun run lint`, `bun run typecheck`, `bun test`), including durable queued-prompt coverage: receipt tracking, admission timeouts without aborting shared sessions, unconfirmed and invalid receipts, receipt disappearance, workdir-switch refusal, and cancellation of queued work.
+- `tests/e2e-real.ts` gained live 0.1.18 receipt checks (202 admission, receipt outcome, delivery attribution) alongside the existing 0.1.15 protocol checks; live 0.1.15 and 0.1.18 each passed 11 protocol checks in PR #13 (online model calls skipped).
+- Added a non-mutating `make ci` target (lint, typecheck, tests, temporary-directory build).
+
 ## 0.3.1 - 2026-10-06
 
 ### Compatibility (serve 0.1.10 → 0.1.15, re-verified against upstream `main`)
