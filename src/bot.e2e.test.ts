@@ -7,6 +7,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import type { Bot } from "grammy";
+import type { Update } from "grammy/types";
 import { createBot } from "./bot.js";
 import type { Config } from "./config.js";
 import { MimoClient, MimoServer, resolveRealPath } from "./mimo.js";
@@ -229,8 +230,239 @@ describe("chat flow", () => {
     await waitFor(() => fake.promptBodies.length > 0);
     await handleText("me too");
     expect(sentTexts()).toContain("Task running. Wait or /cancel.");
-    await client.abort("555");
     await first;
+  });
+
+  it("protects an active session from a second Telegram chat", async () => {
+    fake.promptResponseDelayMs = 700;
+    const first = handleText("first chat");
+    await waitFor(() => fake.promptBodies.length === 1);
+    const sessionId = client.getSessionId("555") ?? "";
+    client.setSession("556", sessionId);
+    await bot.handleUpdate(textUpdate("second chat", ALLOWED, 556) as never);
+    expect(fake.promptBodies).toHaveLength(1);
+    expect(client.getChatIdForSession(sessionId)).toBe("555");
+    expect(sentTexts()).toContain(
+      "Error: That session is already running a task from Telegram.",
+    );
+    await first;
+  });
+
+  it("acknowledges a queued prompt before delivering its assistant reply", async () => {
+    fake.messageBehavior = "queued";
+    await handleText("queued user input");
+    expect(sentTexts()).toEqual([
+      "MiMo Code queued your message. Use /cancel to stop the session.",
+    ]);
+
+    fake.queuedDelivery = {
+      parts: [{ type: "text", text: "queued assistant reply" }],
+    };
+    fake.queuedReceipt = {
+      state: "settled",
+      outcome: "success",
+      deliveryMessageID: "msg_queued_reply",
+    };
+    await waitFor(() => sentTexts().includes("queued assistant reply"));
+    expect(sentTexts()).not.toContain("queued user input");
+    expect(fake.promptBodies).toHaveLength(1);
+  });
+
+  it("reports queue completion when there is no attributable final text", async () => {
+    fake.messageBehavior = "queued";
+    fake.queuedReceipt = { state: "settled", outcome: "success" };
+    await handleText("queued user input");
+    await waitFor(() => sentTexts().length === 2);
+    expect(sentTexts()[1]).toBe(
+      "The queued task completed. Open the session in MiMo Code to view the result.",
+    );
+  });
+
+  it("handles a later /cancel while the first update's receipt is pending", async () => {
+    fake.messageBehavior = "queued";
+    await handleText("queued user input");
+    await handleText("/cancel");
+    expect(sentTexts()).toEqual([
+      "MiMo Code queued your message. Use /cancel to stop the session.",
+      "Task cancelled.",
+    ]);
+    expect(
+      fake.requestLog.filter((request) => request.pathname.endsWith("/abort")),
+    ).toHaveLength(1);
+  });
+
+  for (const acknowledgementDelay of [0, 400]) {
+    it(`protects a timed-out session with an acknowledgement delay of ${acknowledgementDelay}ms`, async () => {
+      const timeoutConfig = { ...config, runTimeoutMs: 150 };
+      const timeoutClient = new MimoClient(timeoutConfig, server);
+      const created = createBot(timeoutConfig, {
+        server,
+        client: timeoutClient,
+      });
+      const calls = interceptTelegramApi(created.bot);
+      const update = (text: string) =>
+        created.bot.handleUpdate(textUpdate(text) as never);
+      const replies = () =>
+        calls.filter((call) => call.method === "sendMessage");
+      await created.bot.init();
+      fake.sessions.set("sess-original", { title: "Original" });
+      fake.sessions.set("sess-other", { title: "Other" });
+      timeoutClient.setSession("555", "sess-original");
+      fake.messageBehavior = "queued";
+      fake.queueAcknowledgementDelayMs = acknowledgementDelay;
+
+      await update("queued work");
+      await waitFor(() =>
+        replies().some((call) =>
+          String(call.payload.text).startsWith("Error:"),
+        ),
+      );
+      const protection = acknowledgementDelay
+        ? "MiMo may still run it"
+        : "A queued task may still be running";
+      await update("/sessions");
+      for (const command of [
+        "2",
+        "/new",
+        "/delete sess-original",
+        "another task",
+      ]) {
+        const before = replies().length;
+        await update(command);
+        await waitFor(() => replies().length > before);
+        expect(String(replies().at(-1)?.payload.text)).toContain(protection);
+      }
+      expect(timeoutClient.getSessionId("555")).toBe("sess-original");
+      expect(fake.promptBodies).toHaveLength(1);
+      expect(
+        fake.requestLog.some((request) => request.method === "DELETE"),
+      ).toBe(false);
+
+      // /cancel is the only way out of an unconfirmed turn, so it must abort
+      // the session and clear the lock for BOTH outcomes.
+      await update("/cancel");
+      expect(String(replies().at(-1)?.payload.text)).toBe("Task cancelled.");
+      expect(fake.aborted).toEqual(["sess-original"]);
+      await update("/new");
+      expect(fake.sessions.has("sess-original")).toBe(false);
+    });
+  }
+
+  it("does not report a live session as deleted when its receipt is gone", async () => {
+    const timeoutConfig = { ...config, runTimeoutMs: 150 };
+    const timeoutClient = new MimoClient(timeoutConfig, server);
+    const created = createBot(timeoutConfig, { server, client: timeoutClient });
+    const calls = interceptTelegramApi(created.bot);
+    const update = (text: string) =>
+      created.bot.handleUpdate(textUpdate(text) as never);
+    const replies = () => calls.filter((call) => call.method === "sendMessage");
+    await created.bot.init();
+    fake.sessions.set("sess-live", { title: "Live" });
+    timeoutClient.setSession("555", "sess-live");
+    fake.messageBehavior = "queued";
+    fake.queuedReceipt = { state: "accepted" };
+
+    await update("queued work");
+    await waitFor(() =>
+      replies().some((call) => String(call.payload.text).startsWith("Error:")),
+    );
+
+    // The queue entry vanished while the session lives on: neither /delete nor
+    // /new may claim the session is gone.
+    fake.queuedReceipt = null;
+    for (const command of ["/delete sess-live", "/new"]) {
+      const before = replies().length;
+      await update(command);
+      await waitFor(() => replies().length > before);
+      const reply = String(replies().at(-1)?.payload.text);
+      expect(reply).not.toContain("Session deleted");
+      expect(reply).not.toContain("Session cleared");
+      expect(reply).toContain("receipt is unavailable");
+    }
+    expect(fake.sessions.has("sess-live")).toBe(true);
+    expect(fake.requestLog.some((request) => request.method === "DELETE")).toBe(
+      false,
+    );
+    expect(timeoutClient.getSessionId("555")).toBe("sess-live");
+
+    await update("/cancel");
+    expect(String(replies().at(-1)?.payload.text)).toBe("Task cancelled.");
+    expect(fake.aborted).toEqual(["sess-live"]);
+    expect(timeoutClient.hasUnconfirmedTurns()).toBe(false);
+  });
+
+  it("allows a workdir switch after a detached receipt has settled", async () => {
+    const timeoutConfig = {
+      ...config,
+      runTimeoutMs: 150,
+      mimoApiUrl: `http://127.0.0.1:${fake.port}`,
+    };
+    const externalServer = new MimoServer(timeoutConfig);
+    const timeoutClient = new MimoClient(timeoutConfig, externalServer);
+    const created = createBot(timeoutConfig, {
+      server: externalServer,
+      client: timeoutClient,
+    });
+    const calls = interceptTelegramApi(created.bot);
+    const update = (text: string) =>
+      created.bot.handleUpdate(textUpdate(text) as never);
+    const replies = () => calls.filter((call) => call.method === "sendMessage");
+    await created.bot.init();
+    fake.sessions.set("sess-settled", { title: "Settled" });
+    timeoutClient.setSession("555", "sess-settled");
+    fake.messageBehavior = "queued";
+    fake.queuedReceipt = { state: "accepted" };
+
+    await update("queued work");
+    await waitFor(() =>
+      replies().some((call) => String(call.payload.text).startsWith("Error:")),
+    );
+    fake.queuedReceipt = { state: "settled", outcome: "success" };
+
+    await created.bot.handleUpdate(callbackUpdate("wd:sel") as never);
+    expect(timeoutClient.hasUnconfirmedTurns()).toBe(false);
+    expect(
+      calls.some(
+        (call) =>
+          call.method === "editMessageText" &&
+          String(call.payload.text).includes("Working directory updated"),
+      ),
+    ).toBe(true);
+  });
+
+  it("recovers when a detached session is deleted on the server", async () => {
+    const timeoutConfig = { ...config, runTimeoutMs: 500 };
+    const timeoutClient = new MimoClient(timeoutConfig, server);
+    const created = createBot(timeoutConfig, { server, client: timeoutClient });
+    const calls = interceptTelegramApi(created.bot);
+    const update = (text: string) =>
+      created.bot.handleUpdate(textUpdate(text) as never);
+    const replies = () => calls.filter((call) => call.method === "sendMessage");
+    await created.bot.init();
+    fake.sessions.set("sess-deleted", { title: "Deleted" });
+    timeoutClient.setSession("555", "sess-deleted");
+    fake.messageBehavior = "queued";
+    fake.queuedReceipt = { state: "accepted" };
+
+    await update("queued work");
+    await waitFor(() =>
+      replies().some((call) => String(call.payload.text).startsWith("Error:")),
+    );
+    fake.sessions.delete("sess-deleted");
+
+    await update("/new");
+    expect(String(replies().at(-1)?.payload.text)).toBe(
+      "Session cleared. Send a new message to start fresh.",
+    );
+    expect(timeoutClient.hasUnconfirmedTurns()).toBe(false);
+    expect(timeoutClient.getSessionId("555")).toBeUndefined();
+
+    fake.messageBehavior = "resolve";
+    await update("new input");
+    await waitFor(() =>
+      replies().some((call) => String(call.payload.text) === "model answer"),
+    );
+    expect(timeoutClient.getSessionId("555")).toBeDefined();
   });
 
   it("surfaces a mimo failure as a sanitized Error reply", async () => {
@@ -447,6 +679,58 @@ describe("model and agent commands", () => {
     expect(fake.promptBodies[0].parts).toEqual([
       { type: "text", text: "build a to-do app" },
     ]);
+  });
+
+  it("rejects unavailable Agent selections and guides /compose on current servers", async () => {
+    fake.agents = [
+      { name: "build", mode: "primary" },
+      { name: "plan", mode: "primary" },
+    ];
+    await handleText("/use plan");
+    await handleText("/use");
+    const list = sentTexts().find((text) => text.includes("Agent</b>"));
+    expect(list).toContain("<code>build</code>");
+    expect(list).not.toContain("compose");
+
+    await handleText("/use compose");
+    expect(sentTexts().at(-1)).toContain("That agent is unavailable");
+    expect(client.getAgent("555")).toBe("plan");
+
+    await handleText("/compose build a to-do app");
+    expect(sentTexts().at(-1)).toContain("/compose-next skill");
+    expect(fake.promptBodies).toEqual([]);
+    expect(client.getAgent("555")).toBe("plan");
+
+    await handleText("/use build");
+    const message = "Use the /compose-next skill to build a to-do app.";
+    await handleText(message);
+    expect(fake.promptBodies[0]).toMatchObject({
+      agent: "build",
+      parts: [{ type: "text", text: message }],
+    });
+  });
+
+  it("keeps the current Agent when the server's Agent list cannot be loaded", async () => {
+    await handleText("/use plan");
+    fake.agents = undefined;
+
+    for (const command of [
+      "/use",
+      "/use build",
+      "/compose inspect the project",
+    ]) {
+      await handleText(command);
+      expect(sentTexts().at(-1)).toContain("Could not load agents");
+    }
+
+    expect(client.getAgent("555")).toBe("plan");
+    expect(fake.promptBodies).toEqual([]);
+  });
+
+  it("reports an empty Agent list without inventing available choices", async () => {
+    fake.agents = [];
+    await handleText("/use");
+    expect(sentTexts()).toEqual(["MiMo Code returned no selectable agents."]);
   });
 
   it("/max sets variant=max on the prompt", async () => {
@@ -802,13 +1086,97 @@ describe("permission flow", () => {
 });
 
 describe("cancel semantics", () => {
+  it("continues polling after an Agent lookup stops responding", async () => {
+    fake.agentResponseDelayMs = 4000;
+    const task = handleText("/use plan");
+    await task;
+    expect(sentTexts()).toContain(
+      "Could not load agents from MiMo Code. Check /status and try again.",
+    );
+    expect(client.getAgent("555")).toBeUndefined();
+    await handleText("/cancel");
+    expect(sentTexts()).toContain("No task running.");
+  });
+
+  it("processes permission replies and /cancel behind a prompt in long polling", async () => {
+    fake.promptResponseDelayMs = 1200;
+    void client.startEvents();
+    await waitFor(() => fake.sseConnections > 0);
+    let polls = 0;
+    const batch = (...updates: Update[]) =>
+      ({ ok: true, result: updates }) as never;
+    bot.api.config.use(async (prev, method, payload, signal) => {
+      if (method !== "getUpdates") return prev(method, payload, signal);
+      if (++polls === 1) {
+        return batch({ ...textUpdate("stalled prompt"), update_id: 1 });
+      }
+      if (polls === 2) {
+        await waitFor(() => fake.promptBodies.length === 1);
+        fake.pushEvent({
+          type: "permission.asked",
+          properties: {
+            id: "perm-polling",
+            permission: "bash",
+            patterns: ["echo fixture"],
+            sessionID: client.getSessionId("555"),
+          },
+        });
+        const getButton = () =>
+          api.find(
+            (call) =>
+              call.method === "sendMessage" && call.payload.reply_markup,
+          )?.payload.reply_markup as
+            | { inline_keyboard: Array<Array<{ callback_data: string }>> }
+            | undefined;
+        await waitFor(() => !!getButton());
+        const button = getButton()?.inline_keyboard[0][0].callback_data ?? "";
+        return batch({ ...callbackUpdate(button), update_id: 2 });
+      }
+      if (polls === 3) {
+        return batch({ ...textUpdate("/cancel"), update_id: 3 });
+      }
+      await Bun.sleep(10);
+      return batch();
+    });
+    const polling = bot.start();
+    try {
+      await waitFor(() => sentTexts().includes("Task cancelled."), 800);
+      await waitFor(() => fake.disconnected === 1, 800);
+      expect(fake.aborted).toHaveLength(1);
+      expect(fake.permissionReplies).toEqual([
+        { id: "perm-polling", reply: "once" },
+      ]);
+      expect(sentTexts()).not.toContain("model answer");
+    } finally {
+      await bot.stop();
+      await polling;
+    }
+  });
+
   it("/cancel aborts the running task", async () => {
+    fake.promptResponseDelayMs = 600;
     const first = handleText("long task");
     await waitFor(() => fake.promptBodies.length > 0);
     await bot.handleUpdate(textUpdate("/cancel") as never);
     expect(sentTexts()).toContain("Task cancelled.");
     expect(fake.aborted).toHaveLength(1);
     await first;
+  });
+
+  it("reports uncertainty before admission and confirms only after retrying cancellation", async () => {
+    fake.messageBehavior = "queued";
+    fake.queueAcknowledgementDelayMs = 400;
+    const task = handleText("wait for admission");
+    await waitFor(() => fake.promptBodies.length === 1);
+    await handleText("/cancel");
+    expect(sentTexts()).toEqual([
+      "Could not cancel the task: MiMo has not acknowledged this task yet. Try cancelling again once it responds.",
+    ]);
+    expect(fake.aborted).toEqual([]);
+    await task;
+    await handleText("/cancel");
+    expect(sentTexts().at(-1)).toBe("Task cancelled.");
+    expect(fake.aborted).toHaveLength(1);
   });
 
   it("/cancel with nothing running says so", async () => {

@@ -24,7 +24,7 @@ Never share your bot token. The bot binds `mimo serve` to loopback only; set `MI
 ### Prerequisites
 
 - [Node.js](https://nodejs.org/) >= 18 or [Bun](https://bun.sh/)
-- [MiMoCode](https://mimo.xiaomi.com/mimocode/install) installed (`npm install -g @mimo-ai/cli`, v0.1.15 recommended — older servers work but skip the permission ask-timeout and never-ask integrations)
+- [MiMo Code](https://mimo.xiaomi.com/mimocode/install) installed with the official installer. Use v0.1.18 for current setups. The permission ask-timeout and never-ask integrations require v0.1.15 or later.
 - A Telegram Bot Token (get from [@BotFather](https://t.me/BotFather))
 
 ### 1. Get Your Telegram Bot Token
@@ -52,6 +52,8 @@ bun run start
 ```
 
 The bot starts `mimo serve` automatically on startup (default port 4096; set via `MIMO_SERVE_PORT`) and shuts it down on exit. If you run `mimo serve` yourself instead — note that since MiMoCode 0.1.15 a server without `--port` binds an OS-assigned random port; pass `--port` explicitly so `MIMO_API_URL` can point at it.
+
+On MiMo Code v0.1.16 and later, a message sent to a busy session can be queued by the server. The bot acknowledges it and tracks the receipt until the server reports an outcome. Use `/cancel` to stop the entire session, including work started by other clients in that session.
 
 ### 4. Configuration
 
@@ -102,9 +104,10 @@ When the agent needs to run a command or write a file, the bot asks right in the
 ```
 /use            # List agents
 /use plan       # Read-only analysis
-/use compose    # Full workflow: plan → code → test → review
-/compose Build a REST API with auth
+/use build      # Build agent
 ```
+
+MiMo Code v0.1.16 removed the built-in `compose` agent. The Telegram command `/compose <task>` still works when the server lists a `compose` agent. On v0.1.18 with the built-in `compose-next` skill enabled, select `/use build` and send a normal Telegram message, for example “Use the /compose-next skill to build a REST API with auth.”
 
 ### Switch Model
 
@@ -134,8 +137,8 @@ When the agent needs to run a command or write a file, the bot asks right in the
 | `/status` | Connection & session info |
 | `/sessions` | List all sessions (reply number to switch) |
 | `/model` | Switch model |
-| `/use` | Switch agent (build/plan/compose) |
-| `/compose` | Run compose mode workflow |
+| `/use` | List and switch available agents |
+| `/compose` | Run the legacy Compose agent if available |
 | `/max` | Run with max parallel sampling |
 | `/think` | Run with thinking mode enabled |
 | `/delete` | Delete a session |

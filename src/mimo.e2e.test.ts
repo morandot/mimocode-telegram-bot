@@ -22,8 +22,10 @@ import {
   MimoClient,
   MimoServer,
   parseSse,
+  ReceiptNotFoundError,
   resolveRealPath,
   SessionBusyError,
+  TaskCancelledError,
   toRunEvent,
 } from "./mimo.js";
 import { FakeMimoServe } from "./testing/fake-mimo-serve.js";
@@ -87,7 +89,9 @@ describe("directory guard", () => {
     client.setSession("chat1", "sess-existing");
     const run = client.sendMessage("chat1", "hi");
     await waitFor(() => fake.promptBodies.length > 0);
-    await client.abort("chat1");
+    // The abort may land before the server acknowledges the prompt, which is
+    // a legitimate rejection; this test only cares about the request URLs.
+    await client.abort("chat1").catch(() => {});
     await run.catch(() => {});
     await client.listSessions();
     await client.listAgents();
@@ -127,6 +131,26 @@ describe("directory guard", () => {
     expect(message).toContain(
       "outside the external server's working directory",
     );
+  });
+
+  it("does not track a prompt rejected by an external server's 403", async () => {
+    const externalServer = new MimoServer({
+      ...config,
+      servePort: fake.port,
+      mimoApiUrl: `http://127.0.0.1:${fake.port}`,
+    });
+    const externalClient = new MimoClient(config, externalServer);
+    externalServer.workdir = "/outside/of/serve/cwd";
+    externalClient.setSession("external-chat", "ses_external");
+
+    await expect(
+      externalClient.sendMessage("external-chat", "input"),
+    ).rejects.toThrow("outside the external server's working directory");
+    expect(externalClient.hasUnconfirmedTurns()).toBe(false);
+    await expect(
+      externalClient.requireConfirmedSession("ses_external"),
+    ).resolves.toBeUndefined();
+    await expect(externalClient.abort("external-chat")).resolves.toBe(false);
   });
 
   it("resolves a symlinked workdir to its real path (0.1.15 session filter)", () => {
@@ -247,6 +271,364 @@ describe("SSE stream lifecycle", () => {
   });
 });
 
+describe("durable queued prompts", () => {
+  beforeEach(() => {
+    fake.version = "0.1.18";
+    fake.messageBehavior = "queued";
+    client.setSession("queued-chat", "ses_queued");
+    fake.sessions.set("ses_queued", { title: "Shared session" });
+  });
+
+  it("waits for settlement and never forwards the input or another turn's SSE", async () => {
+    fake.queueAcknowledgementDelayMs = 150;
+    fake.queuedDelivery = { parts: [{ type: "text", text: "actual reply" }] };
+    client.startEvents().catch(() => {});
+    await waitFor(() => fake.sseConnections > 0);
+    let queued = 0;
+    const events: unknown[] = [];
+    const result = client.sendMessage("queued-chat", "input only", {
+      onQueued: () => {
+        queued++;
+      },
+      onEvent: (event) => events.push(event),
+    });
+    const sendOtherTurn = () =>
+      fake.pushEvent({
+        type: "message.part.updated",
+        properties: {
+          part: {
+            sessionID: "ses_queued",
+            type: "text",
+            text: "another turn",
+            time: { end: 1 },
+          },
+        },
+      });
+    await waitFor(() => fake.promptBodies.length === 1);
+    sendOtherTurn();
+    await waitFor(() => queued === 1);
+    sendOtherTurn();
+    fake.queuedReceipt = {
+      state: "settled",
+      outcome: "success",
+      deliveryMessageID: "msg_queued_reply",
+    };
+    await expect(result).resolves.toEqual({
+      content: "actual reply",
+      sessionId: "ses_queued",
+      queued: true,
+    });
+    expect(events).toEqual([]);
+    expect(queued).toBe(1);
+    expect(fake.promptBodies).toHaveLength(1);
+    expect(fake.aborted).toEqual([]);
+  });
+
+  it("reports completion without text for an intermediate assistant step", async () => {
+    fake.queuedReceipt = {
+      state: "settled",
+      outcome: "success",
+      deliveryMessageID: "msg_queued_reply",
+    };
+    fake.queuedDelivery = {
+      info: {
+        id: "msg_queued_reply",
+        sessionID: "ses_queued",
+        parentID: "msg_queued_input",
+        role: "assistant",
+        finish: "tool-calls",
+      },
+      parts: [{ type: "text", text: "intermediate text" }],
+    };
+    await expect(client.sendMessage("queued-chat", "input")).resolves.toEqual({
+      content: "",
+      sessionId: "ses_queued",
+      queued: true,
+    });
+  });
+
+  it("reports completion without text when the delivery message was removed", async () => {
+    fake.queuedReceipt = {
+      state: "settled",
+      outcome: "success",
+      deliveryMessageID: "msg_queued_reply",
+    };
+    await expect(client.sendMessage("queued-chat", "input")).resolves.toEqual({
+      content: "",
+      sessionId: "ses_queued",
+      queued: true,
+    });
+  });
+
+  it("surfaces a failed receipt without retrying the admitted message", async () => {
+    fake.queuedReceipt = {
+      state: "settled",
+      outcome: "assistant_error",
+      error: "Provider unavailable",
+    };
+    await expect(client.sendMessage("queued-chat", "input")).rejects.toThrow(
+      "Provider unavailable",
+    );
+    expect(fake.promptBodies).toHaveLength(1);
+  });
+
+  it("does not resubmit when a receipt disappears", async () => {
+    fake.queuedReceipt = null;
+    await expect(client.sendMessage("queued-chat", "input")).rejects.toThrow(
+      ReceiptNotFoundError,
+    );
+    expect(fake.promptBodies).toHaveLength(1);
+    expect(fake.sessionCreates).toBe(0);
+  });
+
+  it("reports a missing session when the session itself is gone", async () => {
+    const sessionId = await client.createSession("gone");
+    fake.queuedReceipt = null;
+    // The receipt 404 is ambiguous; only a missing session makes it a
+    // SessionNotFoundError, so callers never report a live session as deleted.
+    fake.sessions.delete(sessionId);
+    client.setSession("queued-chat", sessionId);
+    // The wait path wraps both cases; the point is that this one is NOT
+    // classified as a missing receipt.
+    await expect(client.sendMessage("queued-chat", "input")).rejects.toThrow(
+      "Could not get queued task result",
+    );
+    await expect(
+      client.requireConfirmedSession(sessionId),
+    ).resolves.toBeUndefined();
+    expect(client.hasUnconfirmedTurns()).toBe(false);
+  });
+
+  it("recovers a transient receipt error without resubmitting the prompt", async () => {
+    fake.queuedReceipt = { state: "settled", outcome: "success" };
+    fake.temporaryReceiptFailures = 1;
+    await expect(
+      client.sendMessage("queued-chat", "input"),
+    ).resolves.toMatchObject({
+      queued: true,
+    });
+    expect(fake.promptBodies).toHaveLength(1);
+    expect(fake.temporaryReceiptFailures).toBe(0);
+  });
+
+  it("stops waiting on timeout without aborting a shared session", async () => {
+    const timeoutConfig = { ...config, runTimeoutMs: 200 };
+    const timeoutClient = new MimoClient(timeoutConfig, server);
+    timeoutClient.setSession("queued-chat", "ses_queued");
+    let queued = false;
+    await expect(
+      timeoutClient.sendMessage("queued-chat", "input", {
+        onQueued: () => {
+          queued = true;
+        },
+      }),
+    ).rejects.toThrow("Timed out waiting for queued task");
+    expect(queued).toBe(true);
+    expect(fake.aborted).toEqual([]);
+    expect(await timeoutClient.abort("queued-chat")).toBe(true);
+    expect(fake.aborted).toEqual(["ses_queued"]);
+    expect(await timeoutClient.abort("queued-chat")).toBe(false);
+  });
+
+  for (const behavior of ["drop", "202-then-drop"] as const) {
+    it(`keeps tracking work whose admission was never confirmed (${behavior})`, async () => {
+      client.setSession("queued-chat", "ses_queued");
+      fake.messageBehavior = behavior;
+      await expect(
+        client.sendMessage("queued-chat", "input"),
+      ).rejects.toThrow();
+      // The prompt left the client but the server may have accepted it, so
+      // the session must stay locked and /cancel must still reach it.
+      expect(client.hasUnconfirmedTurns()).toBe(true);
+      await expect(
+        client.requireConfirmedSession("ses_queued"),
+      ).rejects.toThrow("MiMo may still run it");
+      expect(await client.abort("queued-chat")).toBe(true);
+      expect(fake.aborted).toEqual(["ses_queued"]);
+      expect(client.hasUnconfirmedTurns()).toBe(false);
+    });
+  }
+
+  it("refuses a workdir switch while a queued task is unconfirmed", async () => {
+    const timeoutClient = new MimoClient(
+      { ...config, runTimeoutMs: 150 },
+      server,
+    );
+    timeoutClient.setSession("queued-chat", "ses_queued");
+    fake.queuedReceipt = { state: "accepted" };
+    await expect(
+      timeoutClient.sendMessage("queued-chat", "input"),
+    ).rejects.toThrow("Timed out");
+
+    await expect(timeoutClient.setWorkDir("/tmp/other-dir")).rejects.toThrow(
+      "Use /cancel before switching the workspace",
+    );
+    // The guard runs before the managed restart, so nothing moved.
+    expect(timeoutClient.getWorkDir()).toBe(resolveRealPath(WORKDIR));
+    expect(timeoutClient.hasUnconfirmedTurns()).toBe(true);
+
+    await timeoutClient.abort("queued-chat");
+    expect(timeoutClient.hasUnconfirmedTurns()).toBe(false);
+  });
+
+  it("does not abort other work once a timed-out receipt has settled", async () => {
+    const timeoutClient = new MimoClient(
+      { ...config, runTimeoutMs: 150 },
+      server,
+    );
+    timeoutClient.setSession("queued-chat", "ses_queued");
+    await expect(
+      timeoutClient.sendMessage("queued-chat", "input"),
+    ).rejects.toThrow("Timed out");
+    fake.queuedReceipt = { state: "settled", outcome: "success" };
+    expect(await timeoutClient.abort("queued-chat")).toBe(false);
+    expect(fake.aborted).toEqual([]);
+  });
+
+  it("aborts a live session when its queued receipt disappears", async () => {
+    const timeoutClient = new MimoClient(
+      { ...config, runTimeoutMs: 150 },
+      server,
+    );
+    timeoutClient.setSession("queued-chat", "ses_queued");
+    fake.sessions.set("ses_queued", { title: "Live" });
+    await expect(
+      timeoutClient.sendMessage("queued-chat", "input"),
+    ).rejects.toThrow("Timed out");
+
+    fake.queuedReceipt = null;
+    expect(await timeoutClient.abort("queued-chat")).toBe(true);
+    expect(fake.aborted).toEqual(["ses_queued"]);
+    expect(timeoutClient.hasUnconfirmedTurns()).toBe(false);
+    expect(fake.sessions.has("ses_queued")).toBe(true);
+  });
+
+  it("allows cancellation after a queued receipt fails validation", async () => {
+    const timeoutClient = new MimoClient(
+      { ...config, runTimeoutMs: 150 },
+      server,
+    );
+    timeoutClient.setSession("queued-chat", "ses_queued");
+    fake.sessions.set("ses_queued", { title: "Live" });
+    await expect(
+      timeoutClient.sendMessage("queued-chat", "input"),
+    ).rejects.toThrow("Timed out");
+
+    fake.queuedReceipt = { lane: { agentID: "other" } };
+    await expect(
+      timeoutClient.requireConfirmedSession("ses_queued"),
+    ).rejects.toThrow("receipt is unavailable");
+    await expect(timeoutClient.setWorkDir("/tmp/other-dir")).rejects.toThrow(
+      "receipt is unavailable",
+    );
+    expect(await timeoutClient.abort("queued-chat")).toBe(true);
+    expect(fake.aborted).toEqual(["ses_queued"]);
+    expect(timeoutClient.hasUnconfirmedTurns()).toBe(false);
+  });
+
+  it("tracks an invalid receipt as unknown until cancellation", async () => {
+    fake.messageBehavior = "queued";
+    fake.queuedReceipt = { lane: { agentID: "other" } };
+    client.setSession("queued-chat", "ses_queued");
+
+    await expect(client.sendMessage("queued-chat", "input")).rejects.toThrow(
+      "Invalid queue receipt",
+    );
+    expect(client.hasUnconfirmedTurns()).toBe(true);
+    expect(await client.abort("queued-chat")).toBe(true);
+    expect(fake.aborted).toEqual(["ses_queued"]);
+    expect(client.hasUnconfirmedTurns()).toBe(false);
+  });
+
+  it("allows cancellation after a queued receipt has an unknown state", async () => {
+    const timeoutClient = new MimoClient(
+      { ...config, runTimeoutMs: 150 },
+      server,
+    );
+    timeoutClient.setSession("queued-chat", "ses_queued");
+    fake.sessions.set("ses_queued", { title: "Live" });
+    await expect(
+      timeoutClient.sendMessage("queued-chat", "input"),
+    ).rejects.toThrow("Timed out");
+
+    fake.queuedReceipt = { state: "unknown-state" };
+    expect(await timeoutClient.abort("queued-chat")).toBe(true);
+    expect(fake.aborted).toEqual(["ses_queued"]);
+    expect(timeoutClient.hasUnconfirmedTurns()).toBe(false);
+  });
+
+  it("keeps waiting for admission when cancellation cannot yet be confirmed", async () => {
+    fake.queueAcknowledgementDelayMs = 400;
+    let queued = false;
+    const result = client
+      .sendMessage("queued-chat", "input", {
+        onQueued: () => {
+          queued = true;
+        },
+      })
+      .catch((err) => err);
+    await waitFor(() => fake.promptBodies.length === 1);
+    await expect(client.abort("queued-chat")).rejects.toThrow(
+      "has not acknowledged",
+    );
+    expect(fake.aborted).toEqual([]);
+    await waitFor(() => queued);
+    expect(await client.abort("queued-chat")).toBe(true);
+    expect(await result).toBeInstanceOf(TaskCancelledError);
+    expect(fake.aborted).toEqual(["ses_queued"]);
+  });
+
+  it("leaves a shared session running when the 202 only arrives after the timeout", async () => {
+    fake.queueAcknowledgementDelayMs = 400;
+    const timeoutClient = new MimoClient(
+      { ...config, runTimeoutMs: 150 },
+      server,
+    );
+    timeoutClient.setSession("queued-chat", "ses_queued");
+    await expect(
+      timeoutClient.sendMessage("queued-chat", "input"),
+    ).rejects.toThrow("MiMo may still run it");
+    expect(fake.promptBodies).toHaveLength(1);
+    expect(fake.aborted).toEqual([]);
+  });
+
+  it("explicitly aborts the session and stops waiting when cancelled", async () => {
+    fake.abortResponseDelayMs = 650;
+    let queued = false;
+    const result = client
+      .sendMessage("queued-chat", "input", {
+        onQueued: () => {
+          queued = true;
+        },
+      })
+      .catch((err) => err);
+    await waitFor(() => queued);
+    const cancelled = client.abort("queued-chat");
+    await waitFor(() => fake.aborted.length > 0);
+    // Receipt polling observes the server cancellation before the abort
+    // acknowledgement. The command still owns the cancellation notice.
+    fake.queuedReceipt = { state: "cancelled", outcome: "never_ran" };
+    expect(await cancelled).toBe(true);
+    expect(await result).toBeInstanceOf(TaskCancelledError);
+    expect(fake.aborted).toEqual(["ses_queued"]);
+    expect(await client.abort("queued-chat")).toBe(false);
+  });
+
+  it("does not retry or report a reply when MiMo admits no turn", async () => {
+    fake.messageBehavior = "204";
+    let queued = false;
+    await expect(
+      client.sendMessage("queued-chat", "input", {
+        onQueued: () => {
+          queued = true;
+        },
+      }),
+    ).rejects.toThrow("MiMo did not produce a reply");
+    expect(queued).toBe(false);
+    expect(fake.promptBodies).toHaveLength(1);
+  });
+});
+
 // ── real 0.1.15 event fixtures ──────────────────────────
 
 describe("real 0.1.15 event fixtures", () => {
@@ -341,6 +723,21 @@ describe("real 0.1.15 event fixtures", () => {
     const result = await client.sendMessage("chat1", "go");
     expect(result.content).toBe("recovered");
     expect(fake.aborted).toEqual(["sess-busy"]);
+  });
+
+  it("reserves the session across the legacy abort and retry", async () => {
+    client.setSession("chat1", "sess-busy");
+    client.setSession("chat2", "sess-busy");
+    fake.messageBehavior = "409-then-resolve";
+    fake.abortResponseDelayMs = 300;
+    fake.responseParts = [{ type: "text", text: "recovered" }];
+    const first = client.sendMessage("chat1", "first chat");
+    await waitFor(() => fake.aborted.length === 1);
+    await expect(client.sendMessage("chat2", "second chat")).rejects.toThrow(
+      "already running a task",
+    );
+    expect((await first).content).toBe("recovered");
+    expect(fake.promptBodies).toHaveLength(2);
   });
 
   it("reports SessionBusyError when the second attempt also 409s", async () => {

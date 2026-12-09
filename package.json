@@ -13,7 +13,7 @@
   "scripts": {
     "dev": "bun run --watch src/index.ts",
     "start": "bun run src/index.ts",
-    "build": "bun build src/index.ts --outdir dist --target node --banner '#!/usr/bin/env node'",
+    "build": "bun build src/index.ts --outdir dist --target node --external grammy --banner '#!/usr/bin/env node'",
     "typecheck": "bun x tsc --noEmit",
     "test": "bun test",
     "lint": "biome check src/",

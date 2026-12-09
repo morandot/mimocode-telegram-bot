@@ -1,6 +1,6 @@
 # MiMoCode Telegram Bot 使用手册
 
-> 基于源码 `src/` 分析，服务端协议对应 MiMoCode v0.1.15（serve + HTTP + SSE）；旧版服务器可用，但会跳过 ask-timeout / never-ask 集成（启动时告警）。
+> 支持 MiMo Code v0.1.15 的忙会话重试和 v0.1.16 起的排队回执。权限请求超时和问题自动处理需要 v0.1.15 或更新版本。
 
 ---
 
@@ -23,7 +23,7 @@ Telegram 用户 ──消息──▶ Telegram API ──长轮询──▶ gram
 - **权限审批**：`MIMO_SKIP_PERMISSIONS=false`（默认）时，agent 的权限请求以 inline 按钮形式发到 Telegram（✅ 允许一次 / ⚡ 总是允许 / ❌ 拒绝），按钮回调即回复服务端 `permission.reply`；`true` 时自动放行（等价 `--dangerously-skip-permissions`）。
 - **会话持久化**：会话存于 serve 的 SQLite，bot 重启或 serve 重启后会话仍在，`/sessions` + 回复数字可切回。
 - **进度指示**：`sendChatAction("typing")` 每 4s 刷新，任务结束自动消失。
-- **超时控制**：`MIMO_RUN_TIMEOUT_MS`（默认 300000ms）墙钟超时后自动 `session.abort`；`0` 禁用。
+- **超时控制**：`MIMO_RUN_TIMEOUT_MS` 默认 300000 毫秒，设为 `0` 可禁用。收到 HTTP `200` 后，运行超时会请求终止会话。尚未收到响应或已收到排队回执时，超时只会停止等待，MiMo Code 仍可能继续执行任务。
 - **会话恢复**：绑定会话失效（服务端 404）时自动新建会话重试一次。
 
 ### 关键设计决策
@@ -95,6 +95,7 @@ MIMO_SHOW_STEP_FINISH=off     # 步骤结束（含 token/cost 统计）
 - 首个消息自动创建会话（标题取消息前 50 字符）
 - 运行期间实时推送 `MIMO_SHOW_*` 对应的事件（reasoning / tool_use / step_start / step_finish）
 - 完成后发送最终回复（Markdown → Telegram HTML 转换，3500 字符分片，超 5 片降级为文档）
+- MiMo Code v0.1.16 起，向忙会话发送消息时，服务端可以将消息排队。Bot 会提示已排队，并跟踪服务端回执。完成后，如果回执无法关联到明确的最终回复，Bot 会提示在 MiMo Code 中打开会话查看结果。
 - 纯数字消息若与 `/sessions` 列表匹配则切换会话
 
 ### 3.4 权限审批（非命令，自动出现）
@@ -115,7 +116,9 @@ agent 需要执行命令/写文件时，Telegram 出现：
 
 ### 3.6 `/cancel` 和 `/stop` — 取消任务
 
-调用 `POST /session/{id}/abort` 终止当前运行。若没有运行中的任务则提示"无任务运行"。
+调用 `POST /session/{id}/abort` 停止整个会话，也会影响其他客户端在同一会话中发起的工作。等待排队结果超时后，已取得回执的任务仍可用 `/cancel` 取消。如果请求在取得回执前超时，Bot 无法确认是否已接纳任务，会阻止继续发送、切换或删除受影响的会话；此时 `/cancel` 会直接中止该会话，以停止可能仍在运行的任务。如果回执消失但会话仍存在，`/cancel` 同样会尝试中止会话，而不会把回执缺失误报为任务已结束。
+
+如果回执字段无效或状态无法识别，Bot 会保留“接纳状态未知”的保护，直到用户执行 `/cancel`。若服务端已删除该会话，Bot 会清除本地保护记录，随后可正常新建或切换会话。
 
 ### 3.7 `/sessions` — 会话列表与会话切换
 
@@ -132,12 +135,12 @@ agent 需要执行命令/写文件时，Telegram 出现：
 
 ### 3.10 `/use` — Agent 模式切换
 
-- `/use` — 列出服务端可用 agent（`GET /agent`，过滤 subagent）
-- `/use plan|build|compose` — 设置该 chat 的 agent
+- `/use` 列出当前服务端可选的 Agent（`GET /agent`，过滤子 Agent）。
+- `/use <agent>` 将当前聊天切换到列表中的 Agent，例如 `/use build`。
 
 ### 3.11 `/compose` — Compose 工作流
 
-`/compose <需求>` 以 compose agent 运行一次任务。注意：MiMoCode v0.1.8+ 起 compose agent 已弃用，推荐在 build agent 下使用 `/compose-next` skill。
+`/compose <需求>` 使用服务端提供的 `compose` Agent 运行一次任务。MiMo Code v0.1.16 移除了内置的 `compose` Agent。使用 v0.1.18 且已启用内置的 `compose-next` 技能时，先在 Telegram 发送 `/use build`，再发送普通消息，例如「请使用 /compose-next 技能实现带身份验证的 REST API」。
 
 ### 3.12 `/max` — 最大并行采样模式
 

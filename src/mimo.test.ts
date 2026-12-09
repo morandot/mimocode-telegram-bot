@@ -287,6 +287,31 @@ describe("MimoServer", () => {
     expect(server.url).toBe("http://127.0.0.1:9999");
   });
 
+  it("does not claim ownership of a server already listening on the managed port", async () => {
+    const server = new MimoServer({ ...baseConfig, servePort: f().port });
+    await expect(server.start()).rejects.toThrow("Use MIMO_API_URL");
+    expect(server.serverGeneration).toBe(0);
+    expect((await server.health()).ok).toBe(true);
+  });
+
+  it("rejects another process's health response after the managed child exits", async () => {
+    f().unavailableHealthChecks = 1;
+    const server = new MimoServer({
+      ...baseConfig,
+      mimoCliPath: "false",
+      mimoWorkDir: process.cwd(),
+      servePort: f().port,
+    });
+    try {
+      await expect(server.start()).rejects.toThrow(
+        "exited before becoming ready",
+      );
+      expect((await server.health()).ok).toBe(true);
+    } finally {
+      await server.stop();
+    }
+  });
+
   it("exposes the work directory", () => {
     const server = new MimoServer(baseConfig);
     server.workdir = "/srv/project";
@@ -839,12 +864,7 @@ describe("MimoClient.applyServerPolicy", () => {
     expect(f().neverAsk).toEqual([]);
   });
 
-  it("is re-asserted on setWorkDir against an EXTERNAL server (restart is a no-op there)", async () => {
-    // The regression this pins: managed servers re-apply the policy on the
-    // post-restart SSE reconnect, but an external MIMO_API_URL server does
-    // not restart or drop the stream on a /workdir switch — the policy call
-    // in setWorkDir is the ONLY thing that re-applies there. Deleting it
-    // must fail this test.
+  it("reconnects SSE and reasserts policy when switching an external workspace", async () => {
     const externalServer = new MimoServer({
       ...baseConfig,
       servePort: f().port,
@@ -859,10 +879,21 @@ describe("MimoClient.applyServerPolicy", () => {
     // The fake enforces its expected directory; relax it so the switch to
     // an arbitrary workdir still records the policy POSTs.
     f().enforceDirectory = false;
-    await externalClient.setWorkDir("/some/other/dir");
-    expect(f().askTimeouts).toEqual([45_000]);
-    expect(f().neverAsk).toEqual([{ enabled: true }]);
-    f().enforceDirectory = true;
+    void externalClient.startEvents();
+    try {
+      await waitFor(() => f().neverAsk.length === 1);
+      await externalClient.setWorkDir("/some/other/dir");
+      await waitFor(() => f().sseConnections === 2);
+      expect(
+        f()
+          .requestLog.filter((request) => request.pathname === "/event")
+          .map((request) => request.directory),
+      ).toEqual([resolveRealPath(baseConfig.mimoWorkDir), "/some/other/dir"]);
+      expect(f().askTimeouts).toEqual([45_000, 45_000]);
+      expect(f().neverAsk).toEqual([{ enabled: true }, { enabled: true }]);
+    } finally {
+      await externalClient.stopEvents();
+    }
   });
 
   it("notifies onPermissionResolved with reply=dropped when /cancel forgets the ask", async () => {
@@ -878,7 +909,7 @@ describe("MimoClient.applyServerPolicy", () => {
 
     // A run must be registered for abort() to reach the forget path.
     f().messageBehavior = "hang";
-    const run = client.sendMessage("chat-a", "go");
+    const run = client.sendMessage("chat-a", "go").catch((err) => err);
     await waitFor(() => f().promptBodies.length > 0);
     const sessionId = client.getSessionId("chat-a") ?? "";
     expect(sessionId).not.toBe("");
@@ -902,10 +933,9 @@ describe("MimoClient.applyServerPolicy", () => {
       sessionId,
       reply: "dropped",
     });
-    // The hanging prompt request is abandoned (abort() does not cancel an
-    // in-flight fetch; only the run timeout does) — stopEvents tears the
-    // client down; the fake dies in afterEach.
-    void run;
+    expect(await run).toBeInstanceOf(Error);
+    expect(await run).toHaveProperty("message", "Task cancelled");
+    await waitFor(() => f().disconnected === 1);
     await client.stopEvents();
   });
 

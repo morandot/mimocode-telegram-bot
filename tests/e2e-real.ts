@@ -357,6 +357,167 @@ await check("SSE frames arrive as parseable data: events", async () => {
   console.log(`    first events: ${types.slice(0, 3).join(", ")}`);
 });
 
+if (semverAtLeast(health.version ?? "", [0, 1, 16])) {
+  await check(
+    "async prompt receipts track admission and cancellation",
+    async () => {
+      const sessionId = await client.createSession("e2e-real queue receipt");
+      const directory = encodeURIComponent(server.workdir);
+      const endpoint = `${server.url}/session/${sessionId}`;
+      try {
+        const accepted = await fetch(
+          `${endpoint}/prompt_async?directory=${directory}`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              parts: [{ type: "text", text: "Reply with exactly PONG" }],
+            }),
+          },
+        );
+        const acknowledgement = (await accepted.json()) as {
+          receiptId?: string;
+        };
+        if (accepted.status !== 202 || !acknowledgement.receiptId) {
+          throw new Error(
+            `unexpected prompt_async response: ${accepted.status}`,
+          );
+        }
+        const receiptId = acknowledgement.receiptId;
+        const readReceipt = async () => {
+          const response = await fetch(
+            `${endpoint}/receipt/${receiptId}?directory=${directory}`,
+          );
+          return {
+            status: response.status,
+            body: (await response.json()) as {
+              id?: string;
+              state?: string;
+              outcome?: string;
+              inputMessageID?: string;
+              deliveryMessageID?: string;
+              lane?: { sessionID?: string; agentID?: string };
+            },
+          };
+        };
+
+        const pending = await readReceipt();
+        if (
+          pending.status !== 200 ||
+          pending.body.id !== receiptId ||
+          !pending.body.inputMessageID
+        ) {
+          throw new Error("receipt does not identify its input message");
+        }
+        if (
+          pending.body.lane?.sessionID !== sessionId ||
+          pending.body.lane.agentID !== "main" ||
+          !["accepted", "claimed", "settled", "cancelled", "rejected"].includes(
+            pending.body.state ?? "",
+          )
+        ) {
+          throw new Error("receipt does not identify the main session lane");
+        }
+
+        const inputMessageID = pending.body.inputMessageID;
+        if (!inputMessageID) throw new Error("receipt has no input message ID");
+        const input = await fetch(
+          `${endpoint}/message/${inputMessageID}?directory=${directory}`,
+        );
+        const inputBody = (await input.json()) as {
+          info?: { id?: string; sessionID?: string; role?: string };
+        };
+        if (
+          input.status !== 200 ||
+          inputBody.info?.id !== inputMessageID ||
+          inputBody.info.sessionID !== sessionId ||
+          inputBody.info.role !== "user"
+        ) {
+          throw new Error("input message route returned an unexpected message");
+        }
+
+        if (
+          pending.body.state === "settled" &&
+          pending.body.outcome === "success" &&
+          pending.body.deliveryMessageID
+        ) {
+          const delivery = await fetch(
+            `${endpoint}/message/${pending.body.deliveryMessageID}?directory=${directory}`,
+          );
+          const deliveryBody = (await delivery.json()) as {
+            info?: {
+              id?: string;
+              sessionID?: string;
+              role?: string;
+              parentID?: string;
+              finish?: string;
+            };
+          };
+          if (
+            delivery.status !== 200 ||
+            deliveryBody.info?.id !== pending.body.deliveryMessageID ||
+            deliveryBody.info.sessionID !== sessionId ||
+            deliveryBody.info.role !== "assistant" ||
+            deliveryBody.info.parentID !== inputMessageID ||
+            deliveryBody.info.finish !== "stop"
+          ) {
+            throw new Error(
+              "delivery message route returned an unexpected message",
+            );
+          }
+        }
+
+        if (["accepted", "claimed"].includes(pending.body.state ?? "")) {
+          const aborted = await fetch(
+            `${endpoint}/abort?directory=${directory}`,
+            {
+              method: "POST",
+            },
+          );
+          if (!aborted.ok) throw new Error(`abort failed: ${aborted.status}`);
+
+          const deadline = Date.now() + 5000;
+          let finalReceipt = await readReceipt();
+          while (
+            !["settled", "cancelled", "rejected"].includes(
+              finalReceipt.body.state ?? "",
+            ) &&
+            Date.now() < deadline
+          ) {
+            await new Promise((resolve) => setTimeout(resolve, 100));
+            finalReceipt = await readReceipt();
+          }
+          if (
+            finalReceipt.body.state !== "cancelled" &&
+            finalReceipt.body.state !== "settled"
+          ) {
+            throw new Error(
+              `unexpected receipt after abort: ${JSON.stringify(finalReceipt.body)}`,
+            );
+          }
+          if (
+            finalReceipt.body.state === "cancelled" &&
+            finalReceipt.body.outcome !== "never_ran"
+          ) {
+            throw new Error(
+              `unexpected cancellation outcome: ${finalReceipt.body.outcome}`,
+            );
+          }
+        }
+
+        const missing = await fetch(
+          `${endpoint}/receipt/definitely-missing?directory=${directory}`,
+        );
+        if (missing.status !== 404) {
+          throw new Error(`missing receipt returned ${missing.status}`);
+        }
+      } finally {
+        await fetch(`${endpoint}?directory=${directory}`, { method: "DELETE" });
+      }
+    },
+  );
+}
+
 // Real-prompt check — needs working provider credentials.
 if (process.env.MIMO_SKIP_REAL_PROMPT !== "1") {
   const testModel = process.env.MIMO_TEST_MODEL ?? "";
