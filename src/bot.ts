@@ -1401,7 +1401,7 @@ export function createBot(
       }
 
       if (action === "sel") {
-        if (processing.size > 0 || mimo.hasUnconfirmedTurns()) {
+        if (processing.size > 0) {
           await ctx.answerCallbackQuery({
             text: "Wait for active tasks before switching the workspace.",
             show_alert: true,

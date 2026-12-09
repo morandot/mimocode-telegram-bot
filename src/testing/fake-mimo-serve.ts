@@ -233,7 +233,12 @@ export class FakeMimoServe {
     const receiptRoute = /^\/session\/([^/]+)\/receipt\/receipt-fixture$/.exec(
       url.pathname,
     );
-    if (method === "GET" && receiptRoute && this.queuedReceipt) {
+    if (
+      method === "GET" &&
+      receiptRoute &&
+      this.queuedReceipt &&
+      this.sessions.has(receiptRoute[1])
+    ) {
       if (this.temporaryReceiptFailures > 0) {
         this.temporaryReceiptFailures--;
         res.writeHead(503);

@@ -377,7 +377,7 @@ describe("chat flow", () => {
       const reply = String(replies().at(-1)?.payload.text);
       expect(reply).not.toContain("Session deleted");
       expect(reply).not.toContain("Session cleared");
-      expect(reply).toContain("receipt is gone");
+      expect(reply).toContain("receipt is unavailable");
     }
     expect(fake.sessions.has("sess-live")).toBe(true);
     expect(fake.requestLog.some((request) => request.method === "DELETE")).toBe(
@@ -389,6 +389,80 @@ describe("chat flow", () => {
     expect(String(replies().at(-1)?.payload.text)).toBe("Task cancelled.");
     expect(fake.aborted).toEqual(["sess-live"]);
     expect(timeoutClient.hasUnconfirmedTurns()).toBe(false);
+  });
+
+  it("allows a workdir switch after a detached receipt has settled", async () => {
+    const timeoutConfig = {
+      ...config,
+      runTimeoutMs: 150,
+      mimoApiUrl: `http://127.0.0.1:${fake.port}`,
+    };
+    const externalServer = new MimoServer(timeoutConfig);
+    const timeoutClient = new MimoClient(timeoutConfig, externalServer);
+    const created = createBot(timeoutConfig, {
+      server: externalServer,
+      client: timeoutClient,
+    });
+    const calls = interceptTelegramApi(created.bot);
+    const update = (text: string) =>
+      created.bot.handleUpdate(textUpdate(text) as never);
+    const replies = () => calls.filter((call) => call.method === "sendMessage");
+    await created.bot.init();
+    fake.sessions.set("sess-settled", { title: "Settled" });
+    timeoutClient.setSession("555", "sess-settled");
+    fake.messageBehavior = "queued";
+    fake.queuedReceipt = { state: "accepted" };
+
+    await update("queued work");
+    await waitFor(() =>
+      replies().some((call) => String(call.payload.text).startsWith("Error:")),
+    );
+    fake.queuedReceipt = { state: "settled", outcome: "success" };
+
+    await created.bot.handleUpdate(callbackUpdate("wd:sel") as never);
+    expect(timeoutClient.hasUnconfirmedTurns()).toBe(false);
+    expect(
+      calls.some(
+        (call) =>
+          call.method === "editMessageText" &&
+          String(call.payload.text).includes("Working directory updated"),
+      ),
+    ).toBe(true);
+  });
+
+  it("recovers when a detached session is deleted on the server", async () => {
+    const timeoutConfig = { ...config, runTimeoutMs: 500 };
+    const timeoutClient = new MimoClient(timeoutConfig, server);
+    const created = createBot(timeoutConfig, { server, client: timeoutClient });
+    const calls = interceptTelegramApi(created.bot);
+    const update = (text: string) =>
+      created.bot.handleUpdate(textUpdate(text) as never);
+    const replies = () => calls.filter((call) => call.method === "sendMessage");
+    await created.bot.init();
+    fake.sessions.set("sess-deleted", { title: "Deleted" });
+    timeoutClient.setSession("555", "sess-deleted");
+    fake.messageBehavior = "queued";
+    fake.queuedReceipt = { state: "accepted" };
+
+    await update("queued work");
+    await waitFor(() =>
+      replies().some((call) => String(call.payload.text).startsWith("Error:")),
+    );
+    fake.sessions.delete("sess-deleted");
+
+    await update("/new");
+    expect(String(replies().at(-1)?.payload.text)).toBe(
+      "Session cleared. Send a new message to start fresh.",
+    );
+    expect(timeoutClient.hasUnconfirmedTurns()).toBe(false);
+    expect(timeoutClient.getSessionId("555")).toBeUndefined();
+
+    fake.messageBehavior = "resolve";
+    await update("new input");
+    await waitFor(() =>
+      replies().some((call) => String(call.payload.text) === "model answer"),
+    );
+    expect(timeoutClient.getSessionId("555")).toBeDefined();
   });
 
   it("surfaces a mimo failure as a sanitized Error reply", async () => {

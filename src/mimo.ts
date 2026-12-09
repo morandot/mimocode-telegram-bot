@@ -87,6 +87,13 @@ export class ReceiptNotFoundError extends Error {
   }
 }
 
+class InvalidQueueReceiptError extends Error {
+  constructor() {
+    super("Invalid queue receipt");
+    this.name = "InvalidQueueReceiptError";
+  }
+}
+
 export class TaskCancelledError extends Error {
   constructor() {
     super("Task cancelled");
@@ -600,9 +607,21 @@ export class MimoClient {
       try {
         pending = await this.isQueuedTurnPending(turn);
       } catch (err) {
-        if (!(err instanceof ReceiptNotFoundError)) throw err;
+        if (err instanceof SessionNotFoundError) {
+          if (this.detachedTurns.get(chatId) === turn) {
+            this.detachedTurns.delete(chatId);
+            this.forgetPendingAsks(turn.sessionId);
+          }
+          continue;
+        }
+        if (
+          !(err instanceof ReceiptNotFoundError) &&
+          !(err instanceof InvalidQueueReceiptError)
+        ) {
+          throw err;
+        }
         throw new Error(
-          `A queued task's receipt is gone but its session still exists. Use /cancel before ${action}.`,
+          `A queued task's receipt is unavailable but its session still exists. Use /cancel before ${action}.`,
         );
       }
       if (this.detachedTurns.get(chatId) !== turn) continue;
@@ -686,9 +705,19 @@ export class MimoClient {
       try {
         pending = await this.isQueuedTurnPending(turn);
       } catch (err) {
-        if (err instanceof ReceiptNotFoundError) {
+        if (err instanceof SessionNotFoundError) {
+          if (this.detachedTurns.get(chatId) === turn) {
+            this.detachedTurns.delete(chatId);
+            this.forgetPendingAsks(turn.sessionId);
+          }
+          continue;
+        }
+        if (
+          err instanceof ReceiptNotFoundError ||
+          err instanceof InvalidQueueReceiptError
+        ) {
           throw new Error(
-            "The queued task's receipt is gone but the session still exists. Use /cancel or check it in MiMo Code first.",
+            "The queued task's receipt is unavailable but the session still exists. Use /cancel or check it in MiMo Code first.",
           );
         }
         throw err;
@@ -1129,10 +1158,18 @@ export class MimoClient {
           target: state.target,
         };
         opts.onQueued?.();
-        const content = await this.waitForReceipt(queuedTurn, signal, () => {
-          state.settled = true;
-          queuedTurn = undefined;
-        });
+        const content = await this.waitForReceipt(
+          queuedTurn,
+          signal,
+          () => {
+            state.settled = true;
+            queuedTurn = undefined;
+          },
+          () => {
+            admissionTimedOut = true;
+            queuedTurn = undefined;
+          },
+        );
         return { content, sessionId, queued: true };
       }
       if (status === 204 || response?.info?.role === "user") {
@@ -1217,7 +1254,7 @@ export class MimoClient {
       receipt.lane?.sessionID !== turn.sessionId ||
       receipt.lane.agentID !== "main"
     ) {
-      throw new Error("Invalid queue receipt");
+      throw new InvalidQueueReceiptError();
     }
     return receipt;
   }
@@ -1232,13 +1269,14 @@ export class MimoClient {
       receipt.state === "rejected"
     )
       return false;
-    throw new Error("Unknown queue receipt state");
+    throw new InvalidQueueReceiptError();
   }
 
   private async waitForReceipt(
     turn: QueuedTurn,
     signal: AbortSignal,
     onSettled: () => void,
+    onInvalid: () => void,
   ): Promise<string> {
     const { sessionId, inputMessageId, target } = turn;
     const endpoint = `/session/${encodeURIComponent(sessionId)}`;
@@ -1289,6 +1327,7 @@ export class MimoClient {
         return "";
       }
     } catch (err) {
+      if (err instanceof InvalidQueueReceiptError) onInvalid();
       // Admission already succeeded. Never retry the message if a subsequent
       // read fails with the statuses used for legacy prompt retries.
       if (
@@ -1360,6 +1399,11 @@ export class MimoClient {
             await detached.abortRequest;
           } catch (err) {
             detached.abortRequest = undefined;
+            if (err instanceof SessionNotFoundError) {
+              this.detachedTurns.delete(chatId);
+              this.forgetPendingAsks(detached.sessionId);
+              return false;
+            }
             throw err;
           }
           this.detachedTurns.delete(chatId);
@@ -1372,10 +1416,18 @@ export class MimoClient {
         } catch (err) {
           if (err instanceof SessionNotFoundError) {
             // The session itself is gone, so nothing is left running.
-            if (!detached.abortRequest) this.detachedTurns.delete(chatId);
+            if (!detached.abortRequest) {
+              this.detachedTurns.delete(chatId);
+              this.forgetPendingAsks(detached.sessionId);
+            }
             return false;
           }
-          if (!(err instanceof ReceiptNotFoundError)) throw err;
+          if (
+            !(err instanceof ReceiptNotFoundError) &&
+            !(err instanceof InvalidQueueReceiptError)
+          ) {
+            throw err;
+          }
           // The queue entry vanished but the session lives on, so nothing
           // proves the task stopped. /cancel is the user's explicit request
           // to stop whatever is running: aborting the session is the only
@@ -1397,6 +1449,11 @@ export class MimoClient {
           await detached.abortRequest;
         } catch (err) {
           detached.abortRequest = undefined;
+          if (err instanceof SessionNotFoundError) {
+            this.detachedTurns.delete(chatId);
+            this.forgetPendingAsks(detached.sessionId);
+            return false;
+          }
           throw err;
         }
         this.detachedTurns.delete(chatId);
@@ -1582,6 +1639,7 @@ export class MimoClient {
       body: body !== undefined ? JSON.stringify(body) : undefined,
       signal: init?.signal,
     });
+    init?.onStatus?.(res.status);
     if (res.status === 404) throw new SessionNotFoundError(path);
     if (res.status === 409) throw new SessionBusyError(path);
     if (!res.ok) {
@@ -1597,7 +1655,6 @@ export class MimoClient {
       const detail = (await res.text()).slice(0, 200);
       throw new ServerResponseError(res.status, detail);
     }
-    init?.onStatus?.(res.status);
     // Whitespace-only bodies are real: serve 0.1.15 streams keep-alive
     // spaces while a run is in flight and writes nothing more when the run
     // fails before completing, so a failed prompt can answer 200 with " "
